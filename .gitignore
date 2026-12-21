@@ -1,0 +1,10 @@
+.pio/
+.venv/
+node_modules/
+*.log
+*.bin
+*.pem
+*.conf
+*.key
+.env*
+__pycache__/

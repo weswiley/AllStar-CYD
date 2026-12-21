@@ -1,0 +1,17 @@
+#pragma once
+#include "site_config.h"
+#include <Adafruit_ST7789.h>
+
+struct Profile { char name[33], password[64]; };
+namespace portal {
+struct Trial {
+  Profile wifi;
+  Site site;
+  uint8_t car, switching, brightness;
+};
+bool start(Preferences &store, Adafruit_ST7789 &display, bool saved, bool switching, uint8_t brightness);
+bool tick();
+void stop();
+bool take(Preferences &store, Trial &out);
+bool isTailnet(const char *host);
+}

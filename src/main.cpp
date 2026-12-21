@@ -1,0 +1,931 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <Preferences.h>
+#include <Adafruit_ST7789.h>
+#include "calibration.h"
+#include "vpn.h"
+#include "tls_memory.h"
+#include "setup_portal.h"
+#include "hub.h"
+#include "vehicle.h"
+#include "esp_rom_crc.h"
+
+constexpr int TOUCH_CS=1, SD_CS=10, TFT_CS=23, TFT_DC=24, TFT_BL=25;
+Adafruit_ST7789 lcd(&SPI,TFT_CS,TFT_DC,-1);
+constexpr uint16_t bg=0x0864, panel=0x1948, teal=0x03AE, mint=0x67F9;
+Preferences prefs;
+bool storage, autoOpen=false;
+uint8_t brightness=0;
+constexpr uint8_t levels[]={255,130,45};
+const char *brightnessName[]={"Day","Dim","Night"};
+Calibration cal{};
+int step;
+enum Screen { WEB_SETUP, TAIL_QR, CAL, HOME, SCAN, LIST, KEYS, JOIN, FORGET, HUB, LOADING, CHOOSE, OPTIONS, DROP_GROUP, VEHICLE, ERASE_LOGIN, MANUAL, MANUAL_ACTION, MANUAL_CONFIRM };
+Screen screen;
+enum Entry { NETWORK, USERNAME, PASSWORD };
+Entry entry=NETWORK;
+char account[33]{}, secret[64]{};
+uint32_t hubActivity;
+void wipeLogin() {
+  explicit_bzero(account,sizeof account);
+  explicit_bzero(secret,sizeof secret);
+  entry=NETWORK;
+}
+portal::Trial trialSettings{};
+bool switching=true, webTrial=false,setupRequested=false;
+Profile saved{}, candidate{};
+bool testing=false, online=false;
+uint32_t started, retryAt;
+bool retryPending=false;
+int networks, page, layout, typed;
+const char *notice="";
+constexpr char keyboard[][41]={
+  "1234567890qwertyuiopasdfghjkl-zxcvbnm,./",
+  "1234567890QWERTYUIOPASDFGHJKL_ZXCVBNM:?!",
+  "12345678!@#$%^&*()-_=+[]{}\\|;:'\",.<>/?`~"
+};
+constexpr bool checkKeyboard() {
+  bool seen[127]={};
+  for (auto &plane:keyboard) {
+    for (int i=0;i<40;++i) {
+      unsigned key=plane[i];
+      if (key<33 || key>126) return false;
+      seen[key]=true;
+    }
+  }
+  for (int i=33;i<=126;++i) if (!seen[i]) return false;
+  return true;  // Space has a dedicated key.
+}
+static_assert(checkKeyboard(),"Missing keyboard character");
+
+void label(int x,int y,const String &s,uint16_t color=ST77XX_WHITE,int size=2) {
+  lcd.setTextColor(color);
+  lcd.setTextSize(size);
+  lcd.setCursor(x,y);
+  lcd.print(s);
+}
+void button(int x,int y,int w,int h,const String &s,bool accent=false) {
+  lcd.fillRoundRect(x+2,y+2,w-4,h-4,5,accent?teal:panel);
+  int scale=int(s.length()*12)<=w-6?2:1;
+  label(x+(w-int(s.length())*6*scale)/2,y+(h-8*scale)/2,s,ST77XX_WHITE,scale);
+}
+String visible(String s) {
+  for (unsigned i=0;i<s.length();++i)
+    if (s[i]<32 || s[i]>126) s.setCharAt(i,'?');
+  return s;
+}
+void title(Screen next,const char *text) {
+  screen=next;
+  lcd.fillScreen(bg);
+  label(8,10,text,mint);
+}
+int adc(uint8_t cmd) {
+  SPI.transfer(cmd);
+  return (SPI.transfer16(0)>>3)&4095;
+}
+bool readRaw(Point &p) {
+  SPI.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE0));
+  digitalWrite(TOUCH_CS,LOW);
+  int a=adc(0xB1), b=adc(0xC1);
+  adc(0xD1);
+  p.x=adc(0xD1);
+  p.y=adc(0x90);
+  digitalWrite(TOUCH_CS,HIGH);
+  SPI.endTransaction();
+  return a>0 && a<4095 && a+4095-b>400 && p.x>0 && p.x<4095 && p.y>0 && p.y<4095;
+}
+// Emit one event per stable press and require a sustained release.
+bool held=false;
+uint32_t lastDown;
+bool tap(Point &out) {
+  static int n=0;
+  static Point sum;
+  Point p;
+  if (!readRaw(p)) {
+    n=0;
+    if (millis()-lastDown>65) held=false;
+    return false;
+  }
+  lastDown=millis();
+  if (held) return false;
+  if (!n || abs(p.x-sum.x/n)>100 || abs(p.y-sum.y/n)>100) {
+    sum=p;
+    n=1;
+    return false;
+  }
+  sum.x+=p.x;
+  sum.y+=p.y;
+  if (++n<4) return false;
+  out={sum.x/n,sum.y/n};
+  held=true;
+  n=0;
+  return true;
+}
+void target(bool retry=false) {
+  title(CAL,"");
+  label(56,52,retry?"Retry calibration":"Touch calibration",mint);
+  label(52,77,"Tap each crosshair");
+  label(124,156,String(step+1)+" / 5");
+  auto p=targets[step];
+  lcd.drawCircle(p.x,p.y,15,mint);
+  lcd.drawFastHLine(p.x-18,p.y,37,ST77XX_WHITE);
+  lcd.drawFastVLine(p.x,p.y-18,37,ST77XX_WHITE);
+}
+const char *displayedVpn=nullptr;
+void vpnRow() {
+  displayedVpn=vpn::status();
+  lcd.fillRect(0,96,320,44,bg);
+  label(8,102,"Tailscale",mint);
+  label(8,125,displayedVpn,ST77XX_WHITE,1);
+  button(196,96,124,44,"Configure",true);
+}
+bool qrHidden=false;
+uint32_t qrShown=0;
+void showTailQR() {
+  screen=TAIL_QR;
+  int n=vpn::qrSize(), scale=228/(n+8);
+  int offset=(228-scale*n)/2;
+  lcd.fillScreen(bg);
+  lcd.fillRect(0,6,228,228,ST77XX_WHITE);
+  qrShown=vpn::qrRevision();
+  for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+    bool dark=vpn::qrDark(x,y);
+    if(dark) lcd.fillRect(offset+x*scale,6+offset+y*scale,scale,scale,ST77XX_BLACK);
+  }
+  label(234,42,"Scan",mint);
+  label(234,66,"to join",mint);
+  label(234,96,"Tailscale",ST77XX_WHITE,1);
+  button(232,177,86,52,"Hide");
+}
+bool viewingLinks=false;
+int linkPage=0;
+void home() {
+  viewingLinks=false;
+  title(HOME,"AllStar-CYD Community 0.11.0");
+  label(9,32,"Hub "+String(site.node));
+  button(230,0,90,49,vehicle::enabled()?"Car ON":"Car OFF",vehicle::enabled());
+  label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
+  label(9,79,saved.name[0]?visible(saved.name):"No saved network",ST77XX_WHITE,1);
+  vpnRow();
+  label(9,145,storage?notice:"Storage unavailable - session only",ST77XX_YELLOW,1);
+  button(0,160,160,40,"AllScan",true);
+  button(160,160,160,40,"Choose Wi-Fi");
+  button(0,200,110,40,"Calibrate");
+  button(110,200,126,40,"Web setup",true);
+  button(236,200,84,40,"Forget");
+}
+void vehicleMenu() {
+  title(VEHICLE,"Vehicle Mode");
+  label(9,38,vehicle::saved()?"Encrypted session saved":"No saved session",mint,1);
+  button(0,52,320,46,vehicle::enabled()?"Vehicle Mode ON":"Vehicle Mode OFF",vehicle::enabled());
+  button(0,98,320,46,"Dashboard");
+  button(0,144,320,46,"Forget AllScan login");
+  button(0,190,160,50,brightnessName[brightness],true);
+  button(160,190,160,50,"Back");
+}
+void join(bool trial) {
+  testing=trial;
+  retryPending=false;
+  online=false;
+  const Profile &p=trial?candidate:saved;
+  title(JOIN,"Joining Wi-Fi");
+  label(10,80,visible(p.name),ST77XX_WHITE,1);
+  label(10,118,"Waiting for IP...");
+  button(0,195,320,45,"Cancel");
+  WiFi.disconnect(false,false,300);
+  WiFi.begin(p.name,p.password);
+  started=millis();
+}
+void startStation() {
+  if (!WiFi.mode(WIFI_STA) || !WiFi.setBandMode(WIFI_BAND_MODE_AUTO))
+    notice="Radio initialization failed";
+  WiFi.setAutoReconnect(false);
+}
+void resume() {
+  if (setupRequested) {
+    setupRequested=false;
+    if (portal::start(prefs,lcd,saved.name[0],switching,brightness)) {
+      screen=WEB_SETUP;
+      return button(0,194,320,46,"Cancel");
+    }
+    portal::stop();
+    startStation();
+    notice="Web setup failed";
+  }
+  if (webTrial) {
+    candidate=trialSettings.wifi.name[0]?trialSettings.wifi:saved;
+    return join(true);
+  }
+  if (saved.name[0] && !online) join(false);
+  else home();
+}
+bool supported(int i) {
+  auto auth=WiFi.encryptionType(i);
+  return auth==WIFI_AUTH_WPA2_PSK || auth==WIFI_AUTH_WPA3_PSK ||
+         auth==WIFI_AUTH_WPA2_WPA3_PSK || auth==WIFI_AUTH_WPA_WPA2_PSK;
+}
+void list() {
+  title(LIST,"Wi-Fi");
+  label(86,14,"WPA2/3 Personal",mint,1);
+  button(240,0,80,36,"Back");
+  if (networks<=0) label(10,90,networks<0?"Scan failed":"No networks");
+  for (int j=0;j<4 && page+j<networks;++j) {
+    int i=page+j, y=36+j*40;
+    lcd.fillRoundRect(2,y+1,316,38,4,panel);
+    label(10,y+6,visible(WiFi.SSID(i)),ST77XX_WHITE,1);
+    String info=WiFi.channel(i)>14?"5 GHz   ":"2.4 GHz ";
+    info+=String(WiFi.RSSI(i))+" dBm    ";
+    info+=supported(i)?"Select":"Unsupported";
+    label(10,y+22,info,supported(i)?mint:ST77XX_YELLOW,1);
+  }
+  button(0,196,100,44,"Prev");
+  button(100,196,120,44,"Rescan",true);
+  button(220,196,100,44,"Next");
+}
+void scan() {
+  title(SCAN,"Scanning both bands...");
+  WiFi.scanDelete();
+  page=0;
+  networks=WiFi.scanNetworks(true);
+  if (networks!=WIFI_SCAN_RUNNING) list();
+}
+bool polling=false, deferred=false;
+Point deferredTap{};
+uint32_t lastPoll;
+int selected, favPage=0;
+char digits[8]{};
+hub::Action manualAction;
+// Five equal-height rows: number strip, then a telephone keypad.
+constexpr int padEdge(int col) { return col*320/3; }
+constexpr int padKey(int x,int y) {
+  if (x<0 || x>=320 || y<48 || y>=240) return -1;
+  return (y/48-1)*3+(x<padEdge(1)?0:x<padEdge(2)?1:2);
+}
+constexpr bool checkPad() {
+  for (int i=0;i<12;++i) {
+    int col=i%3, top=48*(1+i/3);
+    if (padKey(padEdge(col),top)!=i || padKey(padEdge(col+1)-1,top+47)!=i) return false;
+  }
+  return padKey(160,216)==10 && padKey(319,47)==-1 && padKey(320,239)==-1;
+}
+static_assert(checkPad());
+void manualNumber() {
+  hubActivity=millis();
+  unsigned node=hub::parseNumber(digits);
+  bool locked=hub::protectedNode(node);
+  lcd.fillRect(80,0,160,48,bg);
+  const char *value=*digits?digits:"Node #";
+  label(160-9*strlen(value),locked?3:12,value,locked?ST77XX_YELLOW:mint,3);
+  if (locked) label(106,32,"Hub group protected",ST77XX_YELLOW,1);
+  button(padEdge(2),192,320-padEdge(2),48,"Next",hub::allowed(node));
+}
+void manualPad() {
+  screen=MANUAL;
+  lcd.fillScreen(bg);
+  button(0,0,80,48,"Back");
+  button(240,0,80,48,"Clear");
+  for (int i=0;i<11;++i) {
+    int col=i%3,x=padEdge(col),w=padEdge(col+1)-x,y=(i/3+1)*48;
+    if (i==9) { button(x,y,w,48,"Delete"); continue; }
+    lcd.fillRoundRect(x+2,y+2,w-4,44,6,panel);
+    label(x+(w-24)/2,y+8,String(i==10?0:i+1),ST77XX_WHITE,4);
+  }
+  manualNumber();
+}
+void manualActions() {
+  hubActivity=millis();
+  title(MANUAL_ACTION,"Remote node");
+  label(10,42,digits,mint,4);
+  button(0,88,160,86,"Connect",true);
+  button(160,88,160,86,"Disconnect");
+  button(0,174,320,66,"Edit number");
+}
+void loading() {
+  autoOpen=false;
+  title(LOADING,"AllScan");
+  label(10,90,"Checking hub...",mint);
+  label(10,132,"Hub group protected",ST77XX_WHITE,1);
+}
+void openDashboard() {
+  if (!configured()) { notice="Use Web setup first"; return home(); }
+  if (!online || !vpn::ready()) {
+    notice=online?"Waiting for Tailscale":"Connect Wi-Fi first";
+    autoOpen=vehicle::enabled();
+    return home();
+  }
+  if (vehicle::enabled()) hub::resumeVehicle();
+  else hub::refresh();
+  loading();
+}
+void centered(int x,int y,int w,const String &s,uint16_t color,int scale) {
+  label(x+(w-int(s.length())*6*scale)/2,y,s,color,scale);
+}
+// The classic GFX glyph has five ink columns. Keep both rows at 3x
+// height and narrow only the horizontal spacing for longer call signs.
+constexpr int tileScale(int n) { return n<=8?3:2; }
+constexpr int tilePitch(int n) { return n<=8?18:n<=12?12:11; }
+constexpr int tileWidth(int n) { return (n-1)*tilePitch(n)+5*tileScale(n); }
+static_assert(tileWidth(8)<=154 && tileWidth(12)<=154 && tileWidth(14)<=154);
+void tileLine(int x,int y,const String &text,uint16_t color) {
+  const int n=text.length();
+  int left=x+(160-tileWidth(n))/2;
+  for (int k=0;k<n;++k)
+    lcd.drawChar(left+k*tilePitch(n),y,text[k],color,color,tileScale(n),3);
+}
+void linkedNodes(const hub::Snapshot &v,bool automatic) {
+  static hub::Link previous[4]{};
+  static int oldPage=-1, oldCount=-1;
+  int pages=hub::linkPages(v.count);
+  if (linkPage>=pages) linkPage=pages-1;
+  hub::Link rows[4]{};
+  if (v.links) for (int i=0;i<4 && linkPage*4+i<v.count;++i)
+    rows[i]=v.links[linkPage*4+i];
+  if (automatic && v.count>=0 && oldCount==v.count && oldPage==linkPage &&
+      !memcmp(rows,previous,sizeof rows)) return;
+  oldPage=linkPage;
+  oldCount=v.count;
+  memcpy(previous,rows,sizeof rows);
+  lcd.fillScreen(bg);
+  label(6,8,v.count<0?String("Offline"):"Links "+String(v.count),mint);
+  label(132,11,site.node,ST77XX_WHITE,1);
+  centered(202,8,94,String(linkPage+1)+"/"+String(pages),ST77XX_WHITE,2);
+  if (v.count<0) centered(0,102,320,v.status?v.status:"No data",ST77XX_YELLOW,1);
+  else if (!v.count) centered(0,102,320,"No connected nodes",mint,2);
+  else if (!v.links) centered(0,102,320,"List unavailable",ST77XX_YELLOW,2);
+  else for (int i=0;i<4 && rows[i].node[0];++i) {
+    const auto &row=rows[i];
+    int y=34+40*i;
+    bool spoke=hub::protectedNode(hub::parseNumber(row.node));
+    lcd.fillRoundRect(3,y,314,38,5,spoke?0x124B:panel);
+    String number=visible(row.node);
+    int scale=number.length()<=7?3:number.length()<=11?2:1;
+    label(9,y+(38-scale*8)/2,number,ST77XX_WHITE,scale);
+    label(144,y+5,row.call[0]?visible(row.call):String("-"),mint);
+    String state=row.mode=='R'?"Monitor":row.mode=='C'?"Connecting":"Linked";
+    if (spoke) state="Protected spoke / "+state;
+    label(144,y+25,state,spoke?ST77XX_YELLOW:ST77XX_WHITE,1);
+  }
+  button(0,196,60,44,"<",linkPage>0);
+  button(60,196,96,44,"Back",true);
+  button(156,196,104,44,"Refresh");
+  button(260,196,60,44,">",linkPage+1<pages);
+}
+void hubScreen(bool automatic=false) {
+  const auto &v=hub::view();
+  static hub::Snapshot previous{};
+  lastPoll=millis();
+  if (!automatic) hubActivity=lastPoll;
+  if (viewingLinks) { screen=HUB; return linkedNodes(v,automatic); }
+  bool same=automatic && previous.status==v.status && previous.count==v.count &&
+    previous.signedIn==v.signedIn && previous.active==v.active &&
+    previous.spokes==v.spokes && previous.rx==v.rx && previous.tx==v.tx &&
+    !memcmp(previous.modes,v.modes,sizeof v.modes) &&
+    !memcmp(&previous.favorites,&v.favorites,sizeof v.favorites);
+  previous=v;
+  if (same) return;
+  screen=HUB;
+  lcd.fillRect(0,0,320,52,bg);
+  label(6,4,site.node,mint);
+  bool valid=v.count>=0;
+  const char *state=!valid?"OFFLINE":v.rx&&v.tx?"RX/TX":v.tx?"TX":v.rx?"RX":v.active?"LINKED":"IDLE";
+  centered(95,4,113,state,v.tx?ST77XX_RED:v.rx?ST77XX_YELLOW:mint,2);
+  label(222,8,v.signedIn?"SIGNED IN":"GUEST",ST77XX_WHITE,1);
+  String spokes="Group: ";
+  if (!valid) spokes+="?";
+  else if (!v.spokes) spokes+="none";
+  else for (unsigned i=0;i<=9;++i)
+    if (v.spokes&(1u<<i)) spokes+=char('0'+i);
+  label(6,26,spokes,v.spokes?mint:ST77XX_YELLOW,1);
+  label(213,26,switching?"Switch ON":"Switch OFF",ST77XX_WHITE,1);
+  label(6,39,v.status?v.status:"No data",ST77XX_YELLOW,1);
+  int pages=max(1,(v.favorites.size+3)/4);
+  if (favPage>=pages) favPage=0;
+  for (int i=0;i<4;++i) {
+    int j=favPage*4+i, x=(i%2)*160, y=52+i/2*52;
+    lcd.fillRect(x,y,160,52,bg);
+    if (j>=v.favorites.size) continue;
+    const auto &c=v.favorites.rows[j];
+    bool active=v.active&(1u<<j);
+    char mode=v.modes[j];
+    bool locked=hub::protectedNode(c.node);
+    uint16_t fill=locked?0x39C7:!active?panel:mode=='C'?0x7240:mode=='R'?0x21AE:0x0269;
+    lcd.fillRoundRect(x+2,y+1,156,50,5,fill);
+    String call=visible(c.call);
+    bool hasCall=call.length() && call!="-";
+    tileLine(x,y+(hasCall?3:15),String(c.node),ST77XX_WHITE);
+    if (hasCall) tileLine(x,y+27,call,locked?ST77XX_YELLOW:mint);
+  }
+  if (valid && !v.favorites.size) centered(0,86,320,"No favorites",mint,2);
+  button(0,156,64,40,"<",favPage>0);
+  button(64,156,124,40,"Manual",true);
+  button(188,156,68,40,String(favPage+1)+"/"+String(pages));
+  button(256,156,64,40,">",favPage+1<pages);
+  button(0,196,106,44,"Settings");
+  button(106,196,108,44,valid?"Links "+String(v.count):String("Links ?"),true);
+  button(214,196,106,44,v.signedIn?"Options":"Sign in",true);
+}
+void options() {
+  title(OPTIONS,"Favorite settings");
+  button(0,36,320,40,switching?"Switch favorites: ON":"Switch favorites: OFF",switching);
+  button(0,76,320,40,"Disconnect favorites");
+  button(0,116,320,40,vehicle::saved()?"Forget AllScan login":"Clear login");
+  button(0,156,320,40,"Back");
+  label(12,210,"All spokes protected",mint);
+}
+void choose(int i) {
+  selected=i;
+  const auto &v=hub::view();
+  const auto &c=v.favorites.rows[i];
+  title(CHOOSE,"");
+  centered(0,6,320,String(c.node),ST77XX_WHITE,3);
+  centered(0,35,320,visible(c.call),mint,3);
+  bool linked=v.active&(1u<<i);
+  const char *linkState=v.modes[i]=='C'?"Connecting":v.modes[i]=='R'?"Monitor":"Linked";
+  label(8,70,linked?linkState:switching?
+        "Replace other linked favorites":"Keep other favorites connected",ST77XX_WHITE,1);
+  label(8,92,"Hub group protected",mint);
+  if (linked) button(0,128,320,60,"Disconnect");
+  else {
+    button(0,128,160,60,"Connect",true);
+    button(160,128,160,60,"Monitor");
+  }
+  button(0,188,320,52,"Cancel");
+}
+void keys();
+void signIn() {
+  wipeLogin();
+  entry=USERNAME;
+  layout=typed=0;
+  hubActivity=millis();
+  keys();
+}
+int maximum() { return entry==USERNAME?32:63; }
+int minimum() { return entry==NETWORK?8:entry==USERNAME?2:1; }
+const char *action() { return entry==NETWORK?"Join":entry==USERNAME?"Next":"Login"; }
+char *inputBuffer() { return entry==NETWORK?candidate.password:entry==USERNAME?account:secret; }
+void mask() {
+  lcd.fillRect(0,19,320,23,bg);
+  if (entry==USERNAME) {
+    label(9,24,account,mint,1);
+    return;
+  }
+  label(9,22,String(typed)+" / 63",mint);
+  for (int i=0;i<typed;++i) lcd.drawFastVLine(111+i*3,25,9,mint);
+}
+void keys() {
+  title(KEYS,"");
+  if (entry==NETWORK) {
+    label(8,5,visible(candidate.name),ST77XX_WHITE,1);
+    label(224,5,"Password 8-63",mint,1);
+  } else label(8,5,entry==USERNAME?"AllScan username":"AllScan password",mint,1);
+  mask();
+  for (int i=0;i<40;++i)
+    button(i%10*32,42+i/10*38,32,38,String(keyboard[layout][i]));
+  button(0,194,52,46,"Back");
+  button(52,194,62,46,layout==0?"ABC":layout==1?"#+=":"abc");
+  button(114,194,76,46,"Space");
+  button(190,194,54,46,"Del");
+  button(244,194,76,46,action(),typed>=minimum());
+}
+
+void press(Point p) {
+  if (screen==CAL) {
+    cal.samples[step++]=p;
+    if (step<5) return target();
+    step=0;
+    if (!cal.valid()) return target(true);
+    if (!storage || prefs.putBytes("touch",&cal,sizeof cal)!=sizeof cal)
+      notice="Calibration not saved";
+    return resume();
+  }
+  Point xy;
+  if (!cal.map(p,xy) || xy.x<0 || xy.y<0 || xy.x>=320 || xy.y>=240) return;
+  int x=xy.x, y=xy.y;
+  switch (screen) {
+    case LOADING: break;
+    case TAIL_QR:
+      if (x>=232 && y>=177) { qrHidden=true; home(); }
+      return;
+    case VEHICLE:
+      if (y<52) break;
+      if (y<98) {
+        if (!vehicle::enable(!vehicle::enabled())) {
+          notice="Vehicle setting not saved";
+          return home();
+        }
+        return vehicleMenu();
+      }
+      if (y<144) return openDashboard();
+      if (y>=190) {
+        if (x>=160) return home();
+        brightness=(brightness+1)%3;
+        analogWrite(TFT_BL,levels[brightness]);
+        if (storage) prefs.putUChar("brightness",brightness);
+        return vehicleMenu();
+      }
+      title(ERASE_LOGIN,"Forget saved login?");
+      label(8,60,"Disables Vehicle Mode");
+      label(8,92,"Wi-Fi and VPN unchanged",mint);
+      button(0,158,160,64,"Cancel");
+      button(160,158,160,64,"Forget");
+      break;
+    case ERASE_LOGIN:
+      if (y<158 || y>=222) break;
+      if (x<160) return vehicleMenu();
+      hub::clear();
+      notice=vehicle::forget()?"Login removed":"Removal incomplete";
+      return home();
+    case HUB: {
+      // Only the non-command grid can defer touches. Recheck the new
+      // snapshot before opening an action sheet.
+      if (polling) {
+        if (!deferred) { deferredTap=p; deferred=true; }
+        break;
+      }
+      if (hub::busy()) break;
+      hubActivity=millis();
+      const auto &v=hub::view();
+      if (viewingLinks) {
+        if (y<196) break;
+        if (x<60) { if (linkPage>0) --linkPage; }
+        else if (x<156) { viewingLinks=false; lcd.fillRect(0,156,320,84,bg); }
+        else if (x<260) { hub::refresh(); return loading(); }
+        else if (linkPage+1<hub::linkPages(v.count)) ++linkPage;
+        return hubScreen();
+      }
+      if (y>=196) {
+        if (x<106) { hub::clear(); return home(); }
+        if (x<214) { viewingLinks=true; linkPage=0; return hubScreen(); }
+        if (v.signedIn) return options();
+        return signIn();
+      }
+      if (y<52 || v.count<0) break;
+      if (y>=156) {
+        if (x<64) { if (favPage>0) --favPage; return hubScreen(); }
+        if (x>=256) { if ((favPage+1)*4<v.favorites.size) ++favPage; return hubScreen(); }
+        if (x>=188) break;
+        if (!v.signedIn) return signIn();
+        digits[0]=0;
+        return manualPad();
+      }
+      int index=favPage*4+(y-52)/52*2+x/160;
+      if (index>=v.favorites.size || !hub::allowed(v.favorites.rows[index].node)) break;
+      if (!v.signedIn) return signIn();
+      return choose(index);
+    }
+    case MANUAL: {
+      if (y<48) {
+        if (x<80) return hubScreen();
+        if (x>=240) { digits[0]=0; manualNumber(); }
+        break;
+      }
+      int key=padKey(x,y);
+      if (key<0) break;
+      if (key==11) {
+        if (hub::allowed(hub::parseNumber(digits))) manualActions();
+        break;
+      }
+      int len=strlen(digits);
+      if (key==9) { if (len) digits[len-1]=0; }
+      else if (len<7 && (len || key!=10)) {
+        digits[len]=key==10?'0':char('1'+key);
+        digits[len+1]=0;
+      }
+      return manualNumber();
+    }
+    case MANUAL_ACTION: {
+      if (y>=174) return manualPad();
+      if (y<88 || !hub::allowed(hub::parseNumber(digits))) break;
+      hubActivity=millis();
+      manualAction=x<160?hub::Action::Connect:hub::Action::Drop;
+      title(MANUAL_CONFIRM,x<160?"Connect to hub?":"Disconnect from hub?");
+      label(10,48,digits,mint,4);
+      label(10,98,"Only this node changes");
+      label(10,127,"Hub group protected",mint);
+      button(0,165,160,66,"Cancel");
+      button(160,165,160,66,"Confirm",true);
+      break;
+    }
+    case MANUAL_CONFIRM:
+      if (y<165 || y>=231) break;
+      if (x<160) return manualPad();
+      hub::manual(hub::parseNumber(digits),manualAction);
+      return loading();
+    case CHOOSE:
+      if (y>=188) return hubScreen();
+      if (y>=128) {
+        auto cmd=(hub::view().active&(1u<<selected))?hub::Action::Drop:
+                 x<160?hub::Action::Connect:hub::Action::Monitor;
+        hub::control(selected,cmd,switching);
+        return loading();
+      }
+      break;
+    case OPTIONS:
+      hubActivity=millis();
+      if (y<36) break;
+      if (y<76) {
+        switching=!switching;
+        if (storage) prefs.putBool("switchFav",switching);
+        return options();
+      }
+      if (y<116) {
+        if (!hub::view().active) return hubScreen();
+        title(DROP_GROUP,"Disconnect favorites?");
+        label(8,64,"Only linked favorites");
+        label(8,94,"Hub group protected",mint);
+        button(0,156,160,72,"Cancel");
+        button(160,156,160,72,"Confirm");
+        break;
+      }
+      if (y<156) {
+        hub::clear();
+        if (vehicle::saved()) return vehicleMenu();
+        hub::refresh();
+        return loading();
+      }
+      return hubScreen();
+    case DROP_GROUP:
+      if (y<156 || y>=228) break;
+      if (x<160) return hubScreen();
+      hub::control(-1,hub::Action::DropFavorites,false);
+      return loading();
+    case HOME:
+      if (vpn::qrSize() && y>=96 && y<140 && x<196) { qrHidden=false; return showTailQR(); }
+      if (x>=230 && y<49) { autoOpen=false; return vehicleMenu(); }
+      if (y>=96 && y<140 && x>=196) {
+        if (storage && prefs.putBool("webOnce",true)) ESP.restart();
+        vpnRow();
+        break;
+      }
+      if (y<160) break;
+      if (y<200 && x<160) return openDashboard();
+      if (y<200) {
+        vpn::tick(false);
+        online=false;
+        WiFi.disconnect(false,false,500);
+        notice="";
+        scan();
+      } else if (x<110) {
+        step=0;
+        target();
+      } else if (x<236) {
+        if (storage && prefs.putBool("webOnce",true)) ESP.restart();
+        notice="Cannot start web setup";
+        return home();
+      } else if (saved.name[0]) {
+        title(FORGET,"Forget this network?");
+        label(8,85,visible(saved.name),ST77XX_WHITE,1);
+        button(0,180,160,60,"Cancel");
+        button(160,180,160,60,"Forget",true);
+      }
+      break;
+    case FORGET:
+      if (y<180) break;
+      if (x>=160) {
+        if (storage && prefs.isKey("wifi") && !prefs.remove("wifi")) {
+          notice="Could not remove profile";
+        } else {
+          vpn::tick(false);
+          WiFi.disconnect(false,true,500);
+          online=false;
+          saved={};
+          retryPending=false;
+          notice="Profile removed";
+        }
+      }
+      home();
+      break;
+    case LIST:
+      if (y<36) {
+        if (x>=240) {
+          WiFi.scanDelete();
+          resume();
+        }
+      } else if (y>=196) {
+        if (x<100 && page>=4) { page-=4; list(); }
+        else if (x>=220 && page+4<networks) { page+=4; list(); }
+        else if (x>=100 && x<220) scan();
+      } else {
+        int i=page+(y-36)/40;
+        if (i>=networks || !supported(i)) break;
+        String ssid=WiFi.SSID(i);
+        if (!ssid.length()) break;
+        candidate={};
+        ssid.toCharArray(candidate.name,sizeof candidate.name);
+        layout=typed=0;
+        keys();
+      }
+      break;
+    case KEYS: {
+      hubActivity=millis();
+      char *buffer=inputBuffer();
+      char key=0;
+      if (y<42) break;
+      if (y<194) key=keyboard[layout][(y-42)/38*10+x/32];
+      else if (x<52) {
+        if (entry!=NETWORK) { wipeLogin(); return hubScreen(); }
+        candidate={};
+        return list();
+      }
+      else if (x<114) { layout=(layout+1)%3; return keys(); }
+      else if (x<190) key=' ';
+      else if (x<244) {
+        if (typed) buffer[--typed]=0;
+      } else if (typed>=minimum()) {
+        if (entry==USERNAME) {
+          typed=layout=0;
+          entry=PASSWORD;
+          return keys();
+        }
+        if (entry==PASSWORD) {
+          hub::login(account,secret);
+          wipeLogin();
+          return loading();
+        }
+        WiFi.scanDelete();
+        return join(true);
+      }
+      if (key && typed<maximum()) buffer[typed++]=key;
+      mask();
+      button(244,194,76,46,action(),typed>=minimum());
+      break;
+    }
+    case JOIN:
+      if (y>=195) {
+        WiFi.disconnect(false,false,500);
+        webTrial=false;
+        explicit_bzero(&trialSettings,sizeof trialSettings);
+        candidate={};
+        notice="Canceled";
+        home();
+      }
+      break;
+    default: break;
+  }
+}
+
+void tick() {
+  // Poll asynchronously so touch input remains responsive during joins.
+  if (screen==SCAN) {
+    networks=WiFi.scanComplete();
+    if (networks!=WIFI_SCAN_RUNNING) list();
+  } else if (screen==JOIN) {
+    if (WiFi.status()==WL_CONNECTED && WiFi.SSID()==(testing?candidate.name:saved.name) &&
+        WiFi.localIP()!=IPAddress(0,0,0,0)) {
+      online=true;
+      autoOpen=vehicle::enabled();
+      if (webTrial) {
+        webTrial=false;
+        bool ok=storage && (!trialSettings.wifi.name[0] ||
+          prefs.putBytes("wifi",&candidate,sizeof candidate)==sizeof candidate);
+        if (ok) saved=candidate;
+        candidate={};
+        ok=ok && vpn::configure(trialSettings.site) &&
+          vehicle::enable(trialSettings.car) && prefs.putBool("switchFav",trialSettings.switching) &&
+          prefs.putUChar("brightness",trialSettings.brightness);
+        if (ok) {
+          brightness=trialSettings.brightness;
+          analogWrite(TFT_BL,levels[brightness]);
+          switching=trialSettings.switching;
+        }
+        autoOpen=ok;
+        notice=ok?"Web settings saved":"Check settings - write failed";
+        explicit_bzero(&trialSettings,sizeof trialSettings);
+      } else if (testing) {
+        saved=candidate;
+        candidate={};
+        notice=storage && prefs.putBytes("wifi",&saved,sizeof saved)==sizeof saved
+          ?"Network saved":"Session only - save failed";
+      } else notice="Connected";
+      home();
+    } else if (millis()-started>=20000) {
+      WiFi.disconnect(false,false,500);
+      webTrial=false;
+      explicit_bzero(&trialSettings,sizeof trialSettings);
+      candidate={};
+      notice=testing?"Join failed - profile unchanged":"Offline - retry in 30 seconds";
+      retryPending=!testing;
+      retryAt=millis()+30000;
+      home();
+    }
+  } else if (screen==HOME) {
+    if (online && WiFi.status()!=WL_CONNECTED) {
+      online=false;
+      retryPending=true;
+      retryAt=millis()+5000;
+      notice="Link lost - retry in 5 seconds";
+      home();
+    } else if (retryPending && saved.name[0] && int32_t(millis()-retryAt)>=0) {
+      join(false);
+    }
+  }
+}
+
+void setup() {
+  Serial0.begin(115200,SERIAL_8N1,12,11);
+  Serial0.println("AllStar-CYD Community 0.11.0");
+  tlsMemory::begin();
+  storage=prefs.begin("cyd-community",false);
+  if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
+  for (int pin:{TFT_CS,TOUCH_CS,SD_CS,TFT_BL}) {
+    pinMode(pin,OUTPUT);
+    digitalWrite(pin,HIGH);
+  }
+  if (storage) brightness=prefs.getUChar("brightness",0)%3;
+  if (brightness) analogWrite(TFT_BL,levels[brightness]);
+  SPI.begin(6,2,7,-1);
+  lcd.init(240,320);
+  lcd.setSPISpeed(20000000);
+  lcd.setRotation(1);
+  lcd.invertDisplay(false);
+  lcd.setTextWrap(false);
+  title(HOME,"AllStar-CYD Community 0.11.0");
+  label(10,100,"Hold to recalibrate");
+  int consecutive=0;
+  for (int i=0;i<100 && consecutive<30;++i) {
+    Point raw;
+    consecutive=readRaw(raw)?consecutive+1:0;
+    delay(15);
+  }
+  held=consecutive>=30;
+  lastDown=millis();
+  if (storage && prefs.isKey("wifi") && prefs.getBytesLength("wifi")==sizeof saved) {
+    if (prefs.getBytes("wifi",&saved,sizeof saved)!=sizeof saved ||
+        saved.name[32] || saved.password[63] || strlen(saved.password)<8) saved={};
+  }
+  WiFi.persistent(false);
+  webTrial=storage && portal::take(prefs,trialSettings);
+  bool manual=storage && prefs.getBool("webOnce",false);
+  if (manual) prefs.remove("webOnce");
+  setupRequested=storage && !webTrial && (manual || !configured() || !saved.name[0]);
+  if (!setupRequested) startStation();
+  if (held || !storage || prefs.getBytesLength("touch")!=sizeof cal ||
+      prefs.getBytes("touch",&cal,sizeof cal)!=sizeof cal || !cal.valid()) target();
+  else resume();
+}
+void loop() {
+  Point p;
+  if (screen==WEB_SETUP) {
+    Point xy;
+    if (!portal::tick() || (tap(p) && cal.map(p,xy) && xy.y>=194)) {
+      portal::stop();
+      startStation();
+      resume();
+    }
+    delay(5);
+    return;
+  }
+  if (tap(p)) press(p);
+  if (screen==LOADING && !hub::busy()) hubScreen();
+
+  if (polling && !hub::busy()) {
+    polling=false;
+    hubScreen(true);
+    lcd.fillRect(300,4,18,14,bg);
+    if (deferred && WiFi.status()==WL_CONNECTED) press(deferredTap);
+    deferred=false;
+  }
+  if (!polling && !hub::busy() && !vpn::ready() &&
+      (screen==HUB || screen==CHOOSE || screen==OPTIONS || screen==DROP_GROUP || screen==MANUAL || screen==MANUAL_ACTION || screen==MANUAL_CONFIRM ||
+       (screen==KEYS && entry!=NETWORK))) {
+    wipeLogin();
+    hub::clear();
+    autoOpen=vehicle::enabled();
+    notice="Waiting for Tailscale";
+    home();
+  }
+  if (screen==HUB && !polling && millis()-lastPoll>=(hub::view().count<0?20000u:5000u) &&
+      (vehicle::enabled() || millis()-hubActivity<120000 || !hub::view().signedIn) && WiFi.status()==WL_CONNECTED) {
+    polling=true;
+    lcd.fillCircle(309,10,4,mint);
+    hub::refresh(false);
+  }
+  bool onHub=screen==HUB || screen==OPTIONS || screen==CHOOSE ||
+             screen==DROP_GROUP || screen==MANUAL || screen==MANUAL_ACTION || screen==MANUAL_CONFIRM || (screen==KEYS && entry!=NETWORK);
+  bool disconnected=WiFi.status()!=WL_CONNECTED;
+  if (!polling && onHub && (disconnected || millis()-hubActivity>120000) &&
+      (disconnected || screen!=HUB || (!vehicle::enabled() && hub::view().signedIn))) {
+    wipeLogin();
+    hub::clear();
+    if (!disconnected && (screen==HUB || vehicle::enabled())) {
+      if (vehicle::enabled()) hub::resumeVehicle();
+      else hub::refresh();
+      loading();
+    } else home();
+  }
+  tick();
+  static uint32_t polled=0;
+  if (millis()-polled>=300) {
+    polled=millis();
+    vpn::tick(online && WiFi.status()==WL_CONNECTED);
+    if (!vpn::qrSize()) {
+      qrHidden=false;
+      if (screen==TAIL_QR) home();
+    } else if (screen==HOME && !qrHidden) showTailQR();
+    else if (screen==TAIL_QR && vpn::qrRevision()!=qrShown) showTailQR();
+    if (screen==HOME && displayedVpn!=vpn::status()) vpnRow();
+    if (screen==HOME && online && autoOpen && vpn::ready()) openDashboard();
+  }
+  delay(10);
+}

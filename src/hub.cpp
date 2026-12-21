@@ -1,0 +1,527 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <atomic>
+#include "esp_http_client.h"
+#include "esp_sntp.h"
+#include "cJSON.h"
+#include "esp_crt_bundle.h"
+#include "hub.h"
+#include "vehicle.h"
+#include "vpn.h"
+#include "tls_memory.h"
+
+namespace hub {
+namespace {
+const char *const id=site.node;
+std::atomic<bool> running{false};
+Snapshot snapshot{}, published{};
+Plan pending{};
+unsigned expected;
+unsigned requiredSpokes;
+char form[384]{};
+vehicle::Session session{};
+bool savePending=false;
+bool restorePending=false, checkAccess=false, rejected=false;
+uint32_t checkedAt;
+Catalog catalog{};
+bool syncRequested, manualLinked;
+struct Request {
+  struct ifreq iface{};
+  vehicle::Session issued{};
+  bool stream=false;
+  const char *failure=nullptr;
+  int fail(const char *stage,const char *cause,int code) {
+    int tls=0, flags=0, socketError=0;
+    if (client) {
+      socketError=esp_http_client_get_errno(client);
+      esp_http_client_get_and_clear_last_tls_error(client,&tls,&flags);
+    }
+    Serial0.printf("Hub %s %s rc=%d socket=%d tls=%d verify=%x heap=%u\n",
+      stage,cause,code,socketError,tls,unsigned(flags),unsigned(ESP.getMaxAllocHeap()));
+    failure=flags?"Certificate check failed":cause;
+    return -1;
+  }
+  esp_http_client_handle_t client=nullptr;
+  char cookie[480]{};
+  ~Request() {
+    if (client) esp_http_client_cleanup(client);
+    explicit_bzero(cookie,sizeof cookie);
+    issued.wipe();
+  }
+};
+
+template<size_t N>
+void copyCookie(char (&out)[N], const char *value) {
+  size_t n=strcspn(value,";");
+  if (!n || n>=N || !strncmp(value,"deleted",7)) return;
+  for (size_t i=0;i<n;++i) if (value[i]<33 || value[i]>126) return;
+  memcpy(out,value,n);
+  out[n]=0;
+}
+esp_err_t header(esp_http_client_event_t *e) {
+  if (e->event_id!=HTTP_EVENT_ON_HEADER || !e->header_key || !e->header_value) return ESP_OK;
+  Request &req=*static_cast<Request*>(e->user_data);
+  auto v=e->header_value;
+  if (!strcasecmp(e->header_key,"Content-Type"))
+    req.stream=!strncasecmp(v,"text/event-stream",17);
+  if (!strcasecmp(e->header_key,"Set-Cookie")) {
+    if (!strncmp(v,"name=",5)) copyCookie(req.issued.name,v+5);
+    if (!strncmp(v,"cpass=",6)) copyCookie(req.issued.token,v+6);
+    if (!strncmp(v,"lexp=",5)) copyCookie(req.issued.expiry,v+5);
+  }
+  return ESP_OK;
+}
+
+// No redirects. Credentials go only to the verified personal hub.
+int openRequest(Request &r,bool login,const char *command=nullptr,bool permissions=false) {
+  const char *stage=login?"Login":permissions?"Permission":command?"Command":"Status";
+  if (!configured() || !vpn::ready()) return r.fail(stage,"VPN unavailable",-1);
+  char url[192],statusPath[64];
+  snprintf(statusPath,sizeof statusPath,"astapi/server.php?nodes=%s",id);
+  snprintf(url,sizeof url,"https://%s/allscan/%s",vpn::host(),
+           permissions?"simple/":login?"user/":command?"astapi/connect.php":statusPath);
+  esp_http_client_config_t c{};
+  c.url=url;
+  if (vpn::enabled()) {
+    if (!vpn::bindHub(r.iface)) return r.fail(stage,"VPN route missing",-1);
+    c.if_name=&r.iface;
+  }
+  if (site.certificate[0]) c.cert_pem=site.certificate;
+  else c.crt_bundle_attach=esp_crt_bundle_attach;
+  if (site.tlsName[0]) c.common_name=site.tlsName;
+  c.addr_type=HTTP_ADDR_TYPE_INET;
+  c.timeout_ms=login?15000:9000;
+  if (login) c.buffer_size=4096; // Keep the login cookie headers together.
+  c.disable_auto_redirect=true;
+  c.event_handler=header;
+  c.user_data=&r;
+  c.method=(login||command)?HTTP_METHOD_POST:HTTP_METHOD_GET;
+  auto h=r.client=esp_http_client_init(&c);
+  if (!h) return r.fail(stage,"HTTP init failed",-1);
+  if (login || command) {
+    if (esp_http_client_set_header(h,"Content-Type","application/x-www-form-urlencoded")!=ESP_OK) return r.fail(stage,"Form setup failed",-1);
+  }
+  if (!login && session.valid()) {
+    if (session.expired()) return r.fail(stage,"Session expired",-1);
+    snprintf(r.cookie,sizeof r.cookie,"name=%s; cpass=%s; lexp=%s",session.name,session.token,session.expiry);
+    if (esp_http_client_set_header(h,"Cookie",r.cookie)!=ESP_OK) return r.fail(stage,"Cookie setup failed",-1);
+  }
+  const char *body=login?form:command;
+  int length=body?strlen(body):0;
+  int rc=esp_http_client_open(h,length);
+  if (permissions || login || rc!=ESP_OK) tlsMemory::report();
+  if (rc!=ESP_OK) return r.fail(stage,login?"Login connection failed":
+    permissions?"Permission connection failed":command?"Command connection failed":"Status connection failed",rc);
+  if (!configured() || !vpn::ready()) return r.fail(stage,"VPN unavailable",-1);
+  if (body) {
+    rc=esp_http_client_write(h,body,length);
+    if (rc!=length) return r.fail(stage,login?"Login send failed":"Command send failed",rc);
+  }
+  rc=esp_http_client_fetch_headers(h);
+  if (rc<0) return r.fail(stage,login?"Login response failed":
+    permissions?"Permission response failed":command?"Command response failed":"Status response failed",rc);
+  if (login || permissions) Serial0.printf("Hub %s HTTP %d\n",stage,esp_http_client_get_status_code(h));
+  return esp_http_client_get_status_code(h);
+}
+
+bool matches(const cJSON *v) {
+  return (cJSON_IsString(v) && !strcmp(v->valuestring,id)) ||
+         (cJSON_IsNumber(v) && v->valuedouble==hubNode());
+}
+// AllScan wraps the callsign, frequency and location in one HTML anchor.
+// Keep just the first visible token, never the anchor or its attributes.
+constexpr const char *callStart(const char *s) {
+  while (*s) {
+    if (*s=='<') {
+      while (*s && *s!='>') ++s;
+      if (*s) ++s;
+    } else if (*s==' ' || *s=='\t' || *s=='\n' || *s=='\r') ++s;
+    else break;
+  }
+  return s;
+}
+constexpr int callLength(const char *s) {
+  int i=0;
+  while (s[i]>' ' && s[i]!='<' && s[i]!='&' && i<14) ++i;
+  return i;
+}
+static_assert(callLength(callStart(" <a href='url'>N0CALL 147.510</a>"))==6 &&
+              callLength(callStart("<a>W8MW</a>"))==4 && !*callStart("<a>"));
+
+// The worker can fetch several times per job. Always write to the bank
+// opposite the published snapshot, sized independently of favorite capacity.
+Link *banks[2]{};
+int bankSizes[2]{};
+Link *linkBuffer(int size) {
+  int b=published.links==banks[0]?1:0;
+  if (size>bankSizes[b]) {
+    auto next=static_cast<Link*>(ps_calloc(size,sizeof(Link)));
+    if (!next) return nullptr;
+    free(banks[b]);
+    banks[b]=next;
+    bankSizes[b]=size;
+  }
+  return banks[b];
+}
+const char *parseNodes(const char *line) {
+  cJSON *root=cJSON_ParseWithOpts(line,nullptr,true);
+  if (!root) return "Invalid status data";
+  auto node=cJSON_GetObjectItemCaseSensitive(root,id);
+  auto links=cJSON_GetObjectItemCaseSensitive(node,"remote_nodes");
+  bool ok=cJSON_IsObject(root) && cJSON_GetArraySize(root)==1 &&
+    matches(cJSON_GetObjectItemCaseSensitive(node,"node")) && cJSON_IsArray(links);
+  if (ok) {
+    Link *rows=linkBuffer(cJSON_GetArraySize(links));
+    snapshot.links=rows;
+    snapshot.count=0;
+    String seen="|";
+    cJSON *row;
+    cJSON_ArrayForEach(row,links) {
+      auto field=[&](const char *key)->String {
+        auto v=cJSON_GetObjectItemCaseSensitive(row,key);
+        if (cJSON_IsString(v)) return String(v->valuestring);
+        if (cJSON_IsNumber(v)) return String(v->valueint);
+        return "";
+      };
+      snapshot.rx|=field("cos_keyed")=="1";
+      snapshot.tx|=field("tx_keyed")=="1";
+      String n=field("node");
+      if (!n.length() || n=="1" || field("info")=="NO CONNECTION" ||
+          n.indexOf('|')>=0 || seen.indexOf("|"+n+"|")>=0) continue;
+      seen+=n+"|";
+      if (rows) {
+        Link &item=rows[snapshot.count];
+        item={};
+        n.toCharArray(item.node,sizeof item.node);
+        item.mode=field("mode").charAt(0);
+        auto info=cJSON_GetObjectItemCaseSensitive(row,"info");
+        const char *call=callStart(cJSON_IsString(info)?info->valuestring:"");
+        memcpy(item.call,call,callLength(call));
+        if (!item.call[0] || !strcmp(item.call,"-")) {
+          for (int j=0;j<catalog.size;++j)
+            if (n==String(catalog.rows[j].node))
+              strlcpy(item.call,catalog.rows[j].call,sizeof item.call);
+        }
+      }
+      ++snapshot.count;
+      if (n.length()==6 && strspn(n.c_str(),"0123456789")==6)
+        snapshot.spokes|=spokeBit(n.toInt());
+      if (pending.manual && n==String(pending.target)) manualLinked=true;
+      for (int i=0;i<catalog.size;++i) if (allowed(catalog.rows[i].node) &&
+          n==String(catalog.rows[i].node)) {
+        snapshot.active|=1u<<i;
+        snapshot.modes[i]=field("mode").charAt(0);
+      }
+    }
+  }
+  cJSON_Delete(root);
+  return ok?"Node verified":"Wrong node or format";
+}
+
+// AllScan emits one JSON data line per event. Stop after the first nodes
+// event so the persistent SSE socket cannot hold a task open indefinitely.
+const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit) {
+  char chunk[256];
+  size_t used=0;
+  bool nodes=false;
+  uint32_t since=millis();
+  while (millis()-since<12000) {
+    int n=esp_http_client_read(h,chunk,sizeof chunk);
+    if (n<=0) break;
+    for (int i=0;i<n;++i) {
+      char ch=chunk[i];
+      if (ch=='\r') continue;
+      if (ch!='\n') {
+        if (!ch || used+1>=limit) return "Status too large";
+        line[used++]=ch;
+        continue;
+      }
+      line[used]=0;
+      used=0;
+      if (!strcmp(line,"event: errMsg")) return "AllScan read denied";
+      if (!strncmp(line,"event:",6)) nodes=!strcmp(line,"event: nodes");
+      else if (nodes && !strncmp(line,"data:",5)) return parseNodes(line+5);
+      else if (!*line) nodes=false;
+    }
+  }
+  return "Status timed out";
+}
+
+// Public status is readable without signing in. Verify control permission
+// separately on the hub's own TouchGUI before reporting a restored login.
+const char *textField(cJSON *row,const char *key) {
+  auto v=cJSON_GetObjectItemCaseSensitive(row,key);
+  return cJSON_IsString(v)?v->valuestring:"";
+}
+bool parseChannels(cJSON *items,Catalog &out) {
+  if (!cJSON_IsArray(items) || cJSON_GetArraySize(items)>capacity) return false;
+  cJSON *row;
+  cJSON_ArrayForEach(row,items) {
+    auto &c=out.rows[out.size++];
+    c.node=parseNumber(textField(row,"node"));
+    if (c.node<2) return false;
+    String call=textField(row,"call");
+    call.trim();
+    call.toCharArray(c.call,sizeof c.call);
+  }
+  return true;
+}
+int permission() {
+  Request r;
+  int code=openRequest(r,false,nullptr,true);
+  if (code!=200) return -1;
+  constexpr int limit=65536;
+  char *page=static_cast<char*>(ps_malloc(limit+1));
+  if (!page) return -1;
+  int used=0, result=-1;
+  uint32_t start=millis();
+  while (used<limit && millis()-start<12000) {
+    int n=esp_http_client_read(r.client,page+used,min(1024,limit-used));
+    if (n<=0) break;
+    used+=n;
+    page[used]=0;
+    char *cfg=strstr(page,"window.simpleConfig = {");
+    if (!cfg || !strstr(cfg,"</script>")) continue;
+    char *data=strstr(cfg,"channels:");
+    char expectedNode[40];
+    snprintf(expectedNode,sizeof expectedNode,"localNode: \"%s\"",id);
+    if (!data || !strstr(cfg,expectedNode)) break;
+    int access=strstr(cfg,"canModify: true,")?1:strstr(cfg,"canModify: false,")?0:-1;
+    if (access<0) break;
+    const char *end=nullptr;
+    cJSON *array=cJSON_ParseWithOpts(data+9,&end,false);
+    Catalog next{};
+    if (array && parseChannels(array,next)) {
+      catalog=next;
+      result=access;
+    }
+    cJSON_Delete(array);
+    break;
+  }
+  free(page);
+  if (result==1 && r.issued.valid() && !r.issued.expired()) session=r.issued;
+  return result;
+}
+const char *fetch() {
+  snapshot={};
+  snapshot.count=-1;
+  manualLinked=false;
+  if (WiFi.status()!=WL_CONNECTED) return "Wi-Fi offline";
+  if (time(nullptr)<1735689600) {
+    configTime(0,0,"time.cloudflare.com","pool.ntp.org");
+    for (int i=0;i<80 && time(nullptr)<1735689600;++i) delay(100);
+    esp_sntp_stop();
+    if (time(nullptr)<1735689600) return "Clock sync failed";
+  }
+  if (!vpn::ready()) return "Waiting for VPN";
+  if (restorePending && !form[0]) {
+    restorePending=false;
+    if (vehicle::saved() && !vehicle::load(session)) rejected=true;
+    checkAccess=true;
+  }
+  if (form[0]) {
+    Request login;
+    int code=openRequest(login,true);
+    explicit_bzero(form,sizeof form);
+    if ((code!=302 && code!=303) || !login.issued.valid()) {
+      session.wipe();
+      if (code<0) return login.failure?login.failure:"Login network error";
+      return (code==302 || code==303)?"Login cookies missing":"Login rejected";
+    }
+    session=login.issued;
+    rejected=false;
+    checkAccess=true;
+    savePending=true;
+  }
+  if (session.valid() && session.expired()) { session.wipe(); rejected=true; }
+  if (syncRequested || checkAccess || !checkedAt || millis()-checkedAt>60000 ||
+      pending.action!=Action::None) {
+    auto before=atoll(session.expiry);
+    int access=permission();
+    if (access<0) {
+      checkAccess=true;
+      return "Favorites sync failed - Refresh";
+    }
+    checkedAt=millis();
+    checkAccess=false;
+    if (session.valid() && !access) { session.wipe(); savePending=false; rejected=true; }
+    if (session.valid()) savePending|=before!=atoll(session.expiry);
+  }
+  snapshot.favorites=catalog;
+  Request r;
+  int code=openRequest(r,false);
+  if (code<0) return r.failure?r.failure:"Status network error";
+  if (code!=200 || !r.stream) {
+    if (code==401 || code==403 || (code>=300 && code<400)) {
+      session.wipe();
+      savePending=false;
+    }
+    return "Check AllScan access";
+  }
+  constexpr size_t capacity=32768;
+  char *line=static_cast<char*>(ps_malloc(capacity));
+  if (!line) return "PSRAM unavailable";
+  const char *result=readEvents(r.client,line,capacity);
+  free(line);
+  if (snapshot.count<0) return result;
+  if (rejected) return "Sign in again / check permissions";
+  if (session.valid() && vehicle::enabled()) {
+    if (r.issued.valid() && !r.issued.expired() &&
+        atoll(r.issued.expiry)>atoll(session.expiry)) {
+      session=r.issued;
+      savePending=true;
+    }
+    if (savePending) {
+      savePending=false;
+      if (!vehicle::save(session)) return "Login not saved";
+      return "Encrypted login saved";
+    }
+  }
+  return result;
+}
+// This is the only command transport. Never accept arbitrary node IDs or
+// enable the server's disconnect-all options, even when replacing a favorite.
+bool sendOne(unsigned node,Action action) {
+  if (checkAccess || !session.valid() || snapshot.count<0 || !allowed(node) ||
+      WiFi.status()!=WL_CONNECTED) return false;
+  bool listed=false;
+  for (int i=0;i<catalog.size;++i) listed|=catalog.rows[i].node==node;
+  if (pending.manual) {
+    if (pending.target!=node || pending.action!=action || pending.dropMask) return false;
+  } else if (!listed || !catalog.sameNodes(published.favorites)) return false;
+  const char *verb=action==Action::Connect?"connect":action==Action::Monitor?"monitor":
+                   action==Action::Drop?"disconnect":nullptr;
+  if (!verb) return false;
+  char body[160];
+  snprintf(body,sizeof body,
+    "localnode=%s&remotenode=%u&button=%s&perm=false&autodisc=false&automondisc=false",
+    id,node,verb);
+  Request r;
+  if (openRequest(r,false,body)!=200) return false;
+  char reply[256]{};
+  int n=esp_http_client_read(r.client,reply,sizeof reply-1);
+  char connected[48];
+  snprintf(connected,sizeof connected,"Connect %s to ",id);
+  const char *prefix=action==Action::Connect?connected:
+    action==Action::Monitor?"Monitor ":"Disconnect ";
+  return n>0 && !strncmp(reply,prefix,strlen(prefix));
+}
+
+const char *execute() {
+  const char *status=fetch();
+  if (pending.action==Action::None || snapshot.count<0) return status;
+  if (!session.valid()) return "Sign in first";
+  if (!catalog.sameNodes(published.favorites)) return "Favorites changed - retry";
+  if (snapshot.active!=expected || !retained(requiredSpokes,snapshot.spokes))
+    return "Links changed - retry";
+  requiredSpokes|=snapshot.spokes;
+  if (pending.manual) {
+    bool connect=pending.action==Action::Connect;
+    if (connect==manualLinked) return connect?"Already linked":"Node not linked";
+    if (!sendOne(pending.target,pending.action)) return "Manual request unconfirmed";
+    delay(750);
+    status=fetch();
+    if (snapshot.count<0) return status;
+    if (!retained(requiredSpokes,snapshot.spokes)) return "Check spoke links";
+    if (manualLinked!=connect) return "Sent - check link status";
+    return connect?"Manual node linked":"Manual node disconnected";
+  }
+  for (int i=0;i<catalog.size;++i) {
+    unsigned bit=1u<<i;
+    bool removing=pending.dropMask&bit;
+    if (!removing) continue;
+    if (!sendOne(catalog.rows[i].node,Action::Drop)) return "Drop unconfirmed";
+    expected&=~bit;
+    delay(650);
+    status=fetch();
+    if (snapshot.count<0) return status;
+    if (!catalog.sameNodes(published.favorites)) return "Favorites changed - stopped";
+    if (snapshot.active!=expected || !retained(requiredSpokes,snapshot.spokes))
+      return "Switch stopped - check links";
+    requiredSpokes|=snapshot.spokes;
+  }
+  if (!pending.target) return pending.action==Action::Drop?"Favorite disconnected":"Favorites disconnected";
+  if (!sendOne(pending.target,pending.action)) return "Request unconfirmed";
+  delay(750);
+  status=fetch();
+  if (snapshot.count<0) return status;
+  if (!retained(requiredSpokes,snapshot.spokes)) return "Check spoke links";
+  for (int i=0;i<catalog.size;++i) if (catalog.rows[i].node==pending.target &&
+      (snapshot.active&(1u<<i))) return "Favorite listed";
+  return "Sent - awaiting link";
+}
+void worker(void *) {
+  snapshot.status=execute();
+  explicit_bzero(form,sizeof form);
+  snapshot.signedIn=session.valid() && !checkAccess && !session.expired() && snapshot.count>=0;
+  published=snapshot;
+  running.store(false);
+  vTaskDelete(nullptr);
+}
+void launch(Plan job={},bool sync=true) {
+  syncRequested=sync;
+  pending=job;
+  snapshot={};
+  snapshot.count=-1;
+  running.store(true);
+  if (xTaskCreate(worker,"allscan",14336,nullptr,1,nullptr)!=pdPASS) {
+    explicit_bzero(form,sizeof form);
+    snapshot.status="Low memory";
+    published=snapshot;
+    running.store(false);
+  }
+}
+char *encode(char *dest,const char *p) {
+  constexpr char hex[]="0123456789ABCDEF";
+  while (*p) {
+    unsigned char v=*p++;
+    *dest++='%';
+    *dest++=hex[v>>4];
+    *dest++=hex[v&15];
+  }
+  *dest=0;
+  return dest;
+}
+} // namespace
+bool busy() { return running.load(); }
+const Snapshot &view() { return published; }
+void clear() {
+  if (busy()) return;
+  session.wipe();
+  explicit_bzero(form,sizeof form);
+  published={};
+  restorePending=checkAccess=rejected=savePending=false;
+}
+void login(const char *name,const char *pass) {
+  if (busy() || strlen(name)>32 || strlen(pass)>63) return;
+  clear();
+  strcpy(form,"name=");
+  char *p=encode(form+5,name);
+  strcpy(p,"&pass=");
+  p=encode(p+6,pass);
+  strcpy(p,vehicle::enabled()?"&Submit=Log+In&remember=1":"&Submit=Log+In");
+  launch();
+}
+void control(int index,Action action,bool replace) {
+  if (busy() || !published.signedIn || published.count<0) return;
+  expected=published.active;
+  requiredSpokes=published.spokes;
+  Plan job=plan(published.favorites,expected,index,action,replace);
+  if (job.dropMask || job.target) launch(job);
+}
+void resumeVehicle() {
+  if (busy() || !vehicle::enabled()) return;
+  clear();
+  restorePending=true;
+  launch();
+}
+void manual(unsigned node,Action action) {
+  if (busy() || !published.signedIn || published.count<0) return;
+  Plan job=manualPlan(node,action);
+  if (!job.target) return;
+  expected=published.active;
+  requiredSpokes=published.spokes;
+  launch(job);
+}
+void refresh(bool sync) { if (!busy()) launch({},sync); }
+}
