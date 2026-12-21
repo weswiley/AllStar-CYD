@@ -57,9 +57,24 @@ $('#start').onclick=async()=>{
     status('Verifying flash…');
     for(const p of parts) if(await loader.flashMd5sum(p.address,p.data.length)!==p.md5)
       throw Error('Flash verification failed. Keep the cable connected and retry.');
-    await loader.after('hard_reset');
+    // esptool-js 0.7.1 HardReset only releases RTS. Pulse EN with BOOT released.
+    const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    try {
+      await transport.setDTR(false);
+      try {
+        await transport.setRTS(true);
+        await wait(120);
+      } finally {
+        await transport.setRTS(false);
+      }
+      await wait(350);
+    } catch {
+      $('progress').value=100;
+      status('Verified. Automatic reset failed. Unplug and reconnect USB to start the board.');
+      return;
+    }
     $('progress').value=100;
-    status('Verified. Follow the instructions on the touchscreen.');
+    status('Verified. Follow the touchscreen instructions. If the screen stays black, unplug and reconnect USB.');
   }catch(e){status(e.name==='NotFoundError'?'No port selected.':'Stopped. '+e.message)}
   finally{if(transport)await transport.disconnect().catch(()=>{});busy=false;$('#consent').checked=false;sync()}
 };

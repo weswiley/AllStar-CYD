@@ -18,6 +18,11 @@ board or one you own and trust. Use **Update** only for this edition with
 the same partition layout and active first application slot. The installer
 does not intentionally erase NVS. An interrupted update can require USB recovery.
 
+If the installer reports **Verified** but the screen stays black, unplug
+and reconnect USB once without holding BOOT. Wait for calibration before
+trying another installation. The installer pulses RTS after verification
+to start the application on the NM-CYD-C5.
+
 ## Set up the radio
 
 1. Calibrate the four corners and center. Join the temporary **CYD-Setup-XXXX**
