@@ -10,13 +10,13 @@
 <h1>Put your hub<br>on the <em>touchscreen.</em></h1>
 <p>Install AllStar-CYD on a RockBase NM-CYD-C5 with 16 MB flash and 8 MB PSRAM. Use desktop Chrome or Edge and a USB data cable.</p>
 <ol><li>Back up the original firmware. Close serial monitors.</li>
-<li>Connect your board and select its serial port.</li>
-<li>After restart, calibrate the screen. Join the setup Wi-Fi shown on the display and open <strong>http://192.168.4.1</strong>.</li></ol></section>
-<section class="panel"><div class="eyebrow">01 &nbsp; / &nbsp; CHOOSE A MODE</div>
-<label><input type="radio" name="mode" value="update" checked><span><b>Update community firmware</b><small>Application only. Requires the matching partition table.</small></span></label>
-<label><input type="radio" name="mode" value="first"><span><b>First installation</b><small>Replaces the bootloader, partition table, OTA selector and application. Existing data may become unusable.</small></span></label>
+<li>Connect the board. Choose an installation option and confirm your backup. Select the board’s USB port when prompted.</li>
+<li>After a fresh install, follow the touchscreen prompts. Join the setup Wi-Fi and open <strong>http://192.168.4.1</strong>. After an upgrade, check your saved settings.</li></ol></section>
+<section class="panel"><div class="eyebrow">WHAT’S ON YOUR BOARD?</div>
+<label><input type="radio" name="mode" value="first"><span><b>New / fresh install</b><small>Choose this for a blank board, factory firmware or a different project. Replaces the firmware and partition layout. Existing settings may be lost.</small></span></label>
+<label><input type="radio" name="mode" value="update"><span><b>Upgrade only</b><small>Already running AllStar-CYD Community Edition? This updates the app and leaves the settings partition untouched. If the layout differs, the installer stops.</small></span></label>
 <label class="check"><input type="checkbox" id="consent">I have the NM-CYD-C5 and a backup. I understand flashing replaces firmware.</label>
-<button id="start" disabled>Select port &amp; install</button>
+<button id="start" disabled>Choose an option above</button>
 <progress max="100" value="0"></progress>
 <div role="status" aria-live="polite" id="status">Checking browser support…</div>
 <noscript>Enable JavaScript to use Web Serial.</noscript>

@@ -3,6 +3,8 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const code=fs.readFileSync(__dirname+'/install.js','utf8').replace(/^import .*$/m,'');
 async function run(mode,scenario='ok'){
  const el={'#start':{},'#status':{},'#consent':{checked:true},'progress':{},'input[name=mode]:checked':{value:mode}};
+ if(!mode)el['input[name=mode]:checked']=null;
+ let requests=0;
  const manifest=JSON.parse(fs.readFileSync('docs/manifest.json'));
  const hash=Object.values(manifest).slice(1).map(x=>x.md5);
  const writes=[], signals=[];
@@ -20,15 +22,17 @@ async function run(mode,scenario='ok'){
    async setRTS(v){signals.push(['RTS',v]);if(v && scenario==='reset')throw Error('reset failed')}
    async disconnect(){}
  },setTimeout,crypto:require('node:crypto').webcrypto,Uint8Array,
- window:{isSecureContext:true},navigator:{serial:{requestPort:async()=>({})}},
+ window:{isSecureContext:true},navigator:{serial:{requestPort:async()=>{requests++;return {}}}},
  document:{querySelector:q=>el[q],querySelectorAll:()=>[],addEventListener(){}},
  fetch:async path=>({ok:true,json:async()=>manifest,arrayBuffer:async()=>scenario==='corrupt'?new Uint8Array(8):fs.readFileSync('docs/'+path.slice(2))})};
  vm.runInNewContext(code,context);
  await el['#start'].onclick();
+ if(!mode){assert.equal(requests,0);assert.equal(el['#start'].disabled,true);return}
+ assert.equal(el['#start'].textContent,mode==='first'?'Select port & install':'Select port & upgrade');
  assert.deepEqual(writes,valid?(mode==='first'?[8192,32768,57344,65536]:[65536]):[]);
  assert.deepEqual(signals,valid?[['DTR',false],['RTS',true],['RTS',false]]:[]);
  if(scenario==='reset')assert.match(el['#status'].textContent,/Automatic reset failed/);
  assert.match(el['#status'].textContent,valid?/^Verified/:/^Stopped/);
 }
-(async()=>{await run('first');await run('update');for(const s of ['reset','chip','size','partition','secure','corrupt'])await run('update',s);console.log('8 simulated installer checks passed')})().catch(e=>{console.error(e);process.exitCode=1});
+(async()=>{await run(null);await run('first');await run('update');for(const s of ['reset','chip','size','partition','secure','corrupt'])await run('update',s);console.log('9 simulated installer checks passed')})().catch(e=>{console.error(e);process.exitCode=1});
 

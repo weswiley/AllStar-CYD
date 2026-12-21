@@ -4,10 +4,15 @@ const status=msg=>$('#status').textContent=msg;
 const supported=!!(window.isSecureContext && navigator.serial && crypto.subtle);
 let busy=false;
 function sync(){
-  $('#start').disabled=busy||!supported||!$('#consent').checked;
+  const mode=$('input[name=mode]:checked')?.value;
+  $('#start').textContent=mode==='first'?'Select port & install':mode==='update'?'Select port & upgrade':'Choose an option above';
+  $('#start').disabled=busy||!supported||!mode||!$('#consent').checked;
   document.querySelectorAll('input').forEach(input=>input.disabled=busy);
 }
-document.addEventListener('change',sync);
+document.addEventListener('change',event=>{
+  if(event.target.name==='mode') $('#consent').checked=false;
+  sync();
+});
 status(supported?'Ready for USB. Select your serial port when prompted.':'Use desktop Chrome or Edge over HTTPS or localhost.');
 sync();
 
@@ -31,7 +36,9 @@ async function files(){
 }
 $('#start').onclick=async()=>{
   if(busy||!supported||!$('#consent').checked)return;
-  const first=$('input[name=mode]:checked').value==='first';
+  const mode=$('input[name=mode]:checked')?.value;
+  if(mode!=='first' && mode!=='update')return;
+  const first=mode==='first';
   busy=true;sync();
   let transport;
   $('progress').value=0;
@@ -49,7 +56,7 @@ $('#start').onclick=async()=>{
       throw Error('Security settings prevent this installation.');
     if(await loader.detectFlashSize()!=='16MB') throw Error('Expected 16 MB flash.');
     if(!first && await loader.flashMd5sum(32768,images[1].data.length)!==images[1].md5)
-      throw Error('Partition layout differs. Check the model and back up before a first install.');
+      throw Error('Upgrade stopped. The partition layout differs. Verify your board and backup before choosing New / fresh install.');
     const parts=first?images:[images[3]];
     status('Writing firmware. Keep the USB cable connected.');
     await loader.writeFlash({fileArray:parts,flashMode:'keep',flashFreq:'keep',flashSize:'keep',

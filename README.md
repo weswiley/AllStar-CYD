@@ -9,12 +9,12 @@ This beta targets the ESP32-C5HR8 with 16 MB flash, 8 MB PSRAM,
 ## Install
 
 Use a USB data cable and desktop Chrome or Edge. Back up the board first
-and close serial monitors. Select **First installation** only for a matching
+and close serial monitors. Select **New / fresh install** only for a matching
 board whose previous firmware you are prepared to replace. The installer checks
 the chip and flash size, but cannot identify the wiring or board model.
 First installation writes the bootloader, partition table, OTA selector and
 application. It does not sanitize the previous contents of flash. Use a clean
-board or one you own and trust. Use **Update** only for this edition with
+board or one you own and trust. Use **Upgrade only** only for this edition with
 the same partition layout and active first application slot. The installer
 does not intentionally erase NVS. An interrupted update can require USB recovery.
 
