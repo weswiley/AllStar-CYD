@@ -68,6 +68,19 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.13.0 beta
+
+In **Web setup → Which nodes should stay connected?**, enter up to 32
+exact node numbers separated by commas, spaces or new lines. For example,
+enter `123451, 45678, 789012` to protect three independent links. Save
+and restart. On a new installation, leaving this blank protects only
+the local hub. No number range is inferred from the hub number.
+
+When upgrading an existing configured controller, the old block of ten
+remains protected. The web form lists the other nodes in that block so
+you can review them. To stop protecting a number, delete it and check the
+removal confirmation. Review the list if you switch to a different hub.
+
 ## Version 0.12.0 beta
 
 Adds touchscreen certificate approval and optional setup login, removes the stale Tailscale waiting notice and
@@ -76,9 +89,10 @@ shortens the home title to fit alongside the Vehicle Mode button.
 ## Controls
 
 Use the 2×2 favorites grid or numeric keypad. **Links** lists direct connections.
-Node numbers sharing the hub's prefix before the last digit are protected.
-For example, hub 123450 protects 123450 through 123459. Switching favorites
-only targets eligible favorites. The device never requests disconnect-all.
+Protected links stay visible with a **Protected** label. The controller
+skips these nodes during manual entry, favorite switching, monitoring and
+disconnects. It never requests disconnect-all. This setting cannot prevent
+a remote disconnection or reconnect a lost link.
 Start with read-only status and verify your node and link list before operating.
 The UI supports up to 32 favorites and a 32 KiB status event.
 

@@ -60,8 +60,13 @@ button{background:#64ebcf;color:#082033;font-weight:bold;border:none;padding:16p
 <label>AllScan password<input name="aspass" type="password" maxlength="63" autocomplete="new-password"></label>
 <label><input type="checkbox" name="car" @car> Vehicle Mode</label>
 <p>Sign in automatically after restart. Turning this off pauses saved login. Use Forget AllScan login on the touchscreen to remove it.</p>
-<label><input type="checkbox" name="swap" @swap> Switch favorites on connect</label>
-<p>The hub and its full block of ten consecutive node numbers are protected.</p>
+</fieldset><fieldset><legend>Which nodes should stay connected?</legend>
+<p>The controller will never connect, monitor or disconnect these nodes. They remain visible in Links. The local hub is always protected.</p>
+<label>Protected node numbers (optional)<textarea name="keep" maxlength="384" rows="3" placeholder="123451, 45678, 789012" spellcheck="false">@keep</textarea></label>
+<p>Enter up to 32 exact numbers separated by commas, spaces or new lines. Leave blank to protect only the hub. This does not reconnect dropped links.</p>
+@remove
+<label><input type="checkbox" name="swap" @swap> Switch favorites on connect</label></fieldset>
+<fieldset><legend>Display</legend>
 <label>Brightness<select name="light"><option value="0" @l0>Day</option><option value="1" @l1>Dim</option><option value="2" @l2>Night</option></select></label></fieldset>
 <button>Save &amp; restart</button><p>Setup Wi-Fi will disconnect. Check the touchscreen for connection status.</p></form></html>)WEB";
 
@@ -105,6 +110,14 @@ void form() {
   String html(page);
   html.replace("@token",token);
   html.replace("@node",site.node);
+  String keep;
+  for (unsigned n:hub::protection.nodes) if (n) {
+    if (keep.length()) keep+=", ";
+    keep+=String(n);
+  }
+  html.replace("@keep",keep);
+  html.replace("@remove",keep.length()?
+    "<label><input type=checkbox name=removeKeep> Allow removal of numbers I deleted from the protected list</label>":"");
   html.replace("@ts",site.tailscale?"checked":"");
   html.replace("@direct",configured() && !site.tailscale?String("https://")+site.host+"/allscan/":String(""));
   html.replace("@ip",site.tailscale?site.host:"");
@@ -147,6 +160,12 @@ void save() {
   if (level!="0" && level!="1" && level!="2") return reply(400,"Invalid brightness.");
   static Trial trial;
   explicit_bzero(&trial,sizeof trial);
+  const String &keep=server.arg("keep");
+  if (!server.hasArg("keep") || keep.length()>384 || keep.length()!=strlen(keep.c_str()) ||
+      !hub::parseProtection(hub::parseNumber(node.c_str()),keep.c_str(),trial.keep))
+    return reply(400,"Enter up to 32 different node numbers from 2 to 9999999. Omit the local hub and leading zeros.");
+  if (trial.keep.removes(hub::protection) && !server.hasArg("removeKeep"))
+    return reply(400,"Go back and confirm removal of previously protected nodes, or restore them to the list.");
   trial.site.tailscale=ts;
   device.toCharArray(trial.site.device,sizeof trial.site.device);
   node.toCharArray(trial.site.node,sizeof trial.site.node);
@@ -196,7 +215,7 @@ bool take(Preferences &store, Trial &out) {
   bool ok=store.getBytesLength("webTrial")==sizeof out &&
     store.getBytes("webTrial",&out,sizeof out)==sizeof out;
   return store.remove("webTrial") && ok && !out.site.host[95] && validHost(out.site.host) &&
-    out.brightness<3 && !out.wifi.name[32] && !out.wifi.password[63] &&
+    !out.site.node[7] && out.keep.valid(hub::parseNumber(out.site.node)) && out.brightness<3 && !out.wifi.name[32] && !out.wifi.password[63] &&
     (!out.wifi.name[0] || strlen(out.wifi.password)>=8);
 }
 bool start(Preferences &store,Adafruit_ST7789 &lcd,bool saved,bool switching,uint8_t brightness) {

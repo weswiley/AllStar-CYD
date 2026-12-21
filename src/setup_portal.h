@@ -1,6 +1,7 @@
 #pragma once
 #include "site_config.h"
 #include "vehicle.h"
+#include "protected_nodes.h"
 #include <Adafruit_ST7789.h>
 
 struct Profile { char name[33], password[64]; };
@@ -8,6 +9,7 @@ namespace portal {
 struct Trial {
   Profile wifi;
   Site site;
+  hub::Protection keep;
   vehicle::LockedLogin login;
   uint8_t replaceLogin;
   uint8_t car, switching, brightness;

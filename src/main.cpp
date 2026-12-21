@@ -163,7 +163,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.12.0");
+  title(HOME,"AllStar-CYD 0.13.0");
   label(9,32,"Hub "+String(site.node));
   button(230,0,90,49,vehicle::enabled()?"Car ON":"Car OFF",vehicle::enabled());
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -278,7 +278,7 @@ void manualNumber() {
   lcd.fillRect(80,0,160,48,bg);
   const char *value=*digits?digits:"Node #";
   label(160-9*strlen(value),locked?3:12,value,locked?ST77XX_YELLOW:mint,3);
-  if (locked) label(106,32,"Hub group protected",ST77XX_YELLOW,1);
+  if (locked) label(106,32,"Node protected",ST77XX_YELLOW,1);
   button(padEdge(2),192,320-padEdge(2),48,"Next",hub::allowed(node));
 }
 void manualPad() {
@@ -306,7 +306,7 @@ void loading() {
   autoOpen=false;
   title(LOADING,"AllScan");
   label(10,90,"Checking hub...",mint);
-  label(10,132,"Hub group protected",ST77XX_WHITE,1);
+  label(10,132,"Protected nodes skipped",ST77XX_WHITE,1);
 }
 void openDashboard() {
   if (!configured()) { notice="Use Web setup first"; return home(); }
@@ -365,7 +365,7 @@ void linkedNodes(const hub::Snapshot &v,bool automatic) {
     label(9,y+(38-scale*8)/2,number,ST77XX_WHITE,scale);
     label(144,y+5,row.call[0]?visible(row.call):String("-"),mint);
     String state=row.mode=='R'?"Monitor":row.mode=='C'?"Connecting":"Linked";
-    if (spoke) state="Protected spoke / "+state;
+    if (spoke) state="Protected / "+state;
     label(144,y+25,state,spoke?ST77XX_YELLOW:ST77XX_WHITE,1);
   }
   button(0,196,60,44,"<",linkPage>0);
@@ -417,12 +417,9 @@ void hubScreen(bool automatic=false) {
   const char *state=!valid?"OFFLINE":v.rx&&v.tx?"RX/TX":v.tx?"TX":v.rx?"RX":v.active?"LINKED":"IDLE";
   centered(95,4,113,state,v.tx?ST77XX_RED:v.rx?ST77XX_YELLOW:mint,2);
   label(222,8,v.signedIn?"SIGNED IN":"GUEST",ST77XX_WHITE,1);
-  String spokes="Group: ";
-  if (!valid) spokes+="?";
-  else if (!v.spokes) spokes+="none";
-  else for (unsigned i=0;i<=9;++i)
-    if (v.spokes&(1u<<i)) spokes+=char('0'+i);
-  label(6,26,spokes,v.spokes?mint:ST77XX_YELLOW,1);
+  String spokes="Protected links: ";
+  spokes+=valid?String(__builtin_popcount(v.spokes)):String("?");
+  label(6,26,spokes,mint,1);
   label(213,26,switching?"Switch ON":"Switch OFF",ST77XX_WHITE,1);
   label(6,39,v.status?v.status:"No data",ST77XX_YELLOW,1);
   int pages=max(1,(v.favorites.size+3)/4);
@@ -457,7 +454,7 @@ void options() {
   button(0,76,320,40,"Disconnect favorites");
   button(0,116,320,40,vehicle::saved()?"Forget AllScan login":"Clear login");
   button(0,156,320,40,"Back");
-  label(12,210,"All spokes protected",mint);
+  label(12,210,"Protected nodes skipped",mint);
 }
 void choose(int i) {
   selected=i;
@@ -470,7 +467,7 @@ void choose(int i) {
   const char *linkState=v.modes[i]=='C'?"Connecting":v.modes[i]=='R'?"Monitor":"Linked";
   label(8,70,linked?linkState:switching?
         "Replace other linked favorites":"Keep other favorites connected",ST77XX_WHITE,1);
-  label(8,92,"Hub group protected",mint);
+  label(8,92,"Protected nodes skipped",mint);
   if (linked) button(0,128,320,60,"Disconnect");
   else {
     button(0,128,160,60,"Connect",true);
@@ -641,7 +638,7 @@ void press(Point p) {
       title(MANUAL_CONFIRM,x<160?"Connect to hub?":"Disconnect from hub?");
       label(10,48,digits,mint,4);
       label(10,98,"Only this node changes");
-      label(10,127,"Hub group protected",mint);
+      label(10,127,"Protected nodes skipped",mint);
       button(0,165,160,66,"Cancel");
       button(160,165,160,66,"Confirm",true);
       break;
@@ -672,7 +669,7 @@ void press(Point p) {
         if (!hub::view().active) return hubScreen();
         title(DROP_GROUP,"Disconnect favorites?");
         label(8,64,"Only linked favorites");
-        label(8,94,"Hub group protected",mint);
+        label(8,94,"Protected nodes skipped",mint);
         button(0,156,160,72,"Cancel");
         button(160,156,160,72,"Confirm");
         break;
@@ -825,7 +822,10 @@ void tick() {
         ok=ok && (!change || vehicle::unlock(login,trialSettings.login,trialSettings.site)) &&
           vpn::configure(trialSettings.site) && (!change || vehicle::replace(login)) &&
           vehicle::enable(trialSettings.car) && prefs.putBool("switchFav",trialSettings.switching) &&
-          prefs.putUChar("brightness",trialSettings.brightness);
+          prefs.putUChar("brightness",trialSettings.brightness) &&
+          prefs.putBytes("keepNodes",&trialSettings.keep,sizeof trialSettings.keep)==sizeof trialSettings.keep;
+        if (ok) hub::protection=trialSettings.keep;
+        else hub::protection={};
         if (ok) {
           brightness=trialSettings.brightness;
           analogWrite(TFT_BL,levels[brightness]);
@@ -866,10 +866,18 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.12.0");
+  Serial0.println("AllStar-CYD Community 0.13.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
+  if (storage && configured()) {
+    if (!prefs.isKey("keepNodes")) hub::protection=hub::legacyProtection(hub::hubNode());
+    else if (prefs.getBytes("keepNodes",&hub::protection,sizeof hub::protection)!=sizeof hub::protection ||
+             !hub::protection.valid(hub::hubNode())) {
+      hub::protection={}; // Invalid policy blocks every command.
+      setupRequested=true;
+    }
+  }
   for (int pin:{TFT_CS,TOUCH_CS,SD_CS,TFT_BL}) {
     pinMode(pin,OUTPUT);
     digitalWrite(pin,HIGH);
@@ -882,7 +890,7 @@ void setup() {
   lcd.setRotation(1);
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.12.0");
+  title(HOME,"AllStar-CYD 0.13.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -900,7 +908,7 @@ void setup() {
   webTrial=storage && portal::take(prefs,trialSettings);
   bool manual=storage && prefs.getBool("webOnce",false);
   if (manual) prefs.remove("webOnce");
-  setupRequested=storage && !webTrial && (manual || !configured() || !saved.name[0]);
+  setupRequested=storage && !webTrial && (setupRequested || manual || !configured() || !saved.name[0]);
   if (!setupRequested) startStation();
   if (held || !storage || prefs.getBytesLength("touch")!=sizeof cal ||
       prefs.getBytes("touch",&cal,sizeof cal)!=sizeof cal || !cal.valid()) target();

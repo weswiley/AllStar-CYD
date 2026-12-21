@@ -210,8 +210,7 @@ const char *parseNodes(const char *line) {
         }
       }
       ++snapshot.count;
-      if (n.length()==6 && strspn(n.c_str(),"0123456789")==6)
-        snapshot.spokes|=spokeBit(n.toInt());
+      snapshot.spokes|=spokeBit(parseNumber(n.c_str()));
       if (pending.manual && n==String(pending.target)) manualLinked=true;
       for (int i=0;i<catalog.size;++i) if (allowed(catalog.rows[i].node) &&
           n==String(catalog.rows[i].node)) {
@@ -451,7 +450,7 @@ const char *execute() {
     delay(750);
     status=fetch();
     if (snapshot.count<0) return status;
-    if (!retained(requiredSpokes,snapshot.spokes)) return "Check spoke links";
+    if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
     if (manualLinked!=connect) return "Sent - check link status";
     return connect?"Manual node linked":"Manual node disconnected";
   }
@@ -474,7 +473,7 @@ const char *execute() {
   delay(750);
   status=fetch();
   if (snapshot.count<0) return status;
-  if (!retained(requiredSpokes,snapshot.spokes)) return "Check spoke links";
+  if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
   for (int i=0;i<catalog.size;++i) if (catalog.rows[i].node==pending.target &&
       (snapshot.active&(1u<<i))) return "Favorite listed";
   return "Sent - awaiting link";
