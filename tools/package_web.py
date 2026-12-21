@@ -13,7 +13,7 @@ out.mkdir(exist_ok=True)
 build=root/".pio/build/nm-cyd-c5"
 core=Path(os.getenv("PLATFORMIO_CORE_DIR",str(Path.home()/".platformio")))
 boot=core/"packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
-manifest={"version":"0.11.0"}
+manifest={"version":"0.12.0"}
 for f in (build/"bootloader.bin",build/"partitions.bin",boot,build/"firmware.bin"):
     data=f.read_bytes()
     if Path.home().as_posix().encode() in data or str(Path.home()).encode() in data:
@@ -21,7 +21,7 @@ for f in (build/"bootloader.bin",build/"partitions.bin",boot,build/"firmware.bin
     if f.name in ("firmware.bin","bootloader.bin"):
         assert data[0]==0xe9 and int.from_bytes(data[12:14],"little")==23
     if f.name=="firmware.bin":
-        assert b"AllStar-CYD Community 0.11.0" in data and b"Use Tailscale" in data
+        assert b"AllStar-CYD Community 0.12.0" in data and b"Use Tailscale" in data
     manifest[f.name]={"sha256":hashlib.sha256(data).hexdigest(),"md5":hashlib.md5(data).hexdigest()}
     (out/f.name).write_bytes(data)
 (out/"manifest.json").write_text(json.dumps(manifest,indent=2))

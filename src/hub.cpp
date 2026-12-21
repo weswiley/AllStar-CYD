@@ -9,6 +9,7 @@
 #include "vehicle.h"
 #include "vpn.h"
 #include "tls_memory.h"
+#include "trust.h"
 
 namespace hub {
 namespace {
@@ -86,8 +87,7 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
     if (!vpn::bindHub(r.iface)) return r.fail(stage,"VPN route missing",-1);
     c.if_name=&r.iface;
   }
-  if (site.certificate[0]) c.cert_pem=site.certificate;
-  else c.crt_bundle_attach=esp_crt_bundle_attach;
+  trust::configure(c);
   if (site.tlsName[0]) c.common_name=site.tlsName;
   c.addr_type=HTTP_ADDR_TYPE_INET;
   c.timeout_ms=login?15000:9000;
@@ -110,8 +110,14 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   int length=body?strlen(body):0;
   int rc=esp_http_client_open(h,length);
   if (permissions || login || rc!=ESP_OK) tlsMemory::report();
-  if (rc!=ESP_OK) return r.fail(stage,login?"Login connection failed":
-    permissions?"Permission connection failed":command?"Command connection failed":"Status connection failed",rc);
+  if (rc!=ESP_OK) {
+    int result=r.fail(stage,login?"Login connection failed":
+      permissions?"Permission connection failed":command?"Command connection failed":"Status connection failed",rc);
+    esp_http_client_cleanup(h);
+    r.client=nullptr;
+    if (!command) trust::inspect(c);
+    return result;
+  }
   if (!configured() || !vpn::ready()) return r.fail(stage,"VPN unavailable",-1);
   if (body) {
     rc=esp_http_client_write(h,body,length);
@@ -266,10 +272,10 @@ bool parseChannels(cJSON *items,Catalog &out) {
   }
   return true;
 }
-int permission() {
+int permission(const char *&reason) {
   Request r;
   int code=openRequest(r,false,nullptr,true);
-  if (code!=200) return -1;
+  if (code!=200) {reason=r.failure;return -1;}
   constexpr int limit=65536;
   char *page=static_cast<char*>(ps_malloc(limit+1));
   if (!page) return -1;
@@ -302,6 +308,15 @@ int permission() {
   if (result==1 && r.issued.valid() && !r.issued.expired()) session=r.issued;
   return result;
 }
+char *encode(char *dest,const char *p);
+void prepareLogin(const char *name,const char *pass) {
+  strcpy(form,"name=");
+  char *p=encode(form+5,name);
+  strcpy(p,"&pass=");
+  p=encode(p+6,pass);
+  strcpy(p,vehicle::enabled()?"&Submit=Log+In&remember=1":"&Submit=Log+In");
+}
+bool loginBlocked=false;
 const char *fetch() {
   snapshot={};
   snapshot.count=-1;
@@ -316,7 +331,15 @@ const char *fetch() {
   if (!vpn::ready()) return "Waiting for VPN";
   if (restorePending && !form[0]) {
     restorePending=false;
-    if (vehicle::saved() && !vehicle::load(session)) rejected=true;
+    if (!vehicle::load(session) || session.expired()) {
+      session.wipe();
+      if (vehicle::hasLogin()) {
+        if (loginBlocked) return "Check login in Web setup";
+        vehicle::Login login{};
+        if (!vehicle::readLogin(login)) return "Check login in Web setup";
+        prepareLogin(login.user,login.pass);
+      } else if (vehicle::saved()) rejected=true;
+    }
     checkAccess=true;
   }
   if (form[0]) {
@@ -326,8 +349,13 @@ const char *fetch() {
     if ((code!=302 && code!=303) || !login.issued.valid()) {
       session.wipe();
       if (code<0) return login.failure?login.failure:"Login network error";
+      if (vehicle::hasLogin()) {
+        loginBlocked=true;
+        return "Login failed - check Web setup";
+      }
       return (code==302 || code==303)?"Login cookies missing":"Login rejected";
     }
+    loginBlocked=false;
     session=login.issued;
     rejected=false;
     checkAccess=true;
@@ -337,10 +365,11 @@ const char *fetch() {
   if (syncRequested || checkAccess || !checkedAt || millis()-checkedAt>60000 ||
       pending.action!=Action::None) {
     auto before=atoll(session.expiry);
-    int access=permission();
+    const char *reason=nullptr;
+    int access=permission(reason);
     if (access<0) {
       checkAccess=true;
-      return "Favorites sync failed - Refresh";
+      return reason?reason:"Favorites sync failed - Refresh";
     }
     checkedAt=millis();
     checkAccess=false;
@@ -495,11 +524,7 @@ void clear() {
 void login(const char *name,const char *pass) {
   if (busy() || strlen(name)>32 || strlen(pass)>63) return;
   clear();
-  strcpy(form,"name=");
-  char *p=encode(form+5,name);
-  strcpy(p,"&pass=");
-  p=encode(p+6,pass);
-  strcpy(p,vehicle::enabled()?"&Submit=Log+In&remember=1":"&Submit=Log+In");
+  prepareLogin(name,pass);
   launch();
 }
 void control(int index,Action action,bool replace) {

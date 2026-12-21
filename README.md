@@ -38,18 +38,40 @@ to start the application on the NM-CYD-C5.
    QR on the screen if prompted and authorize the device in the same tailnet.
    The firmware uses MicroLink, a third-party Tailscale client. No exit node,
    subnet routing, reusable auth key or direct fallback is required.
-4. HTTPS checks the public CA bundle by default. For a private certificate,
-   enter the DNS name on the certificate and paste a trusted public CA or
-   self-signed PEM certificate (up to 2301 bytes). Verify it independently.
-   Never paste a private key. This is often necessary when accessing by IP.
-5. **Save & restart** tries the new Wi-Fi before committing the profile.
-   If the hub is unreachable, check the URL, certificate name, clock and
-   firewall. Reopen **Settings → Web setup** to change networks or modes.
-   Changing the hub or transport clears the saved AllScan session.
-6. Sign in on the device. Vehicle Mode can restore a valid saved session.
-   Store the device securely. NVS stores Wi-Fi and device identity data.
-   The session encryption key is on the same device. Revoke the session
-   and the tailnet device if hardware is lost. Do not operate while driving.
+4. Leave **Advanced HTTPS trust** closed for normal setup. Publicly trusted
+   HTTPS works automatically. If a self-signed certificate is presented,
+   the controller displays the server and SHA-256 fingerprint. Check all
+   64 digits against a trusted copy on the server before tapping **Trust**.
+   If uncertain, tap **Cancel**. Restart to retry. The controller pins the
+   exact certificate for this profile, including when connecting by IP.
+   A changed pin requires approval again. **Replace** removes saved login
+   information. Explicit PEM configuration remains available for private CAs.
+   Never enter a private key.
+5. Optionally enter your **AllScan username and password** together
+   (up to 32 and 63 bytes respectively). This enables Vehicle Mode.
+   Leave both empty to retain a saved login for an unchanged hub.
+   Use the temporary Wi-Fi only in a private location. The setup page uses
+   HTTP, so anyone with access to the setup network may pose a risk.
+6. **Save & restart** tries Wi-Fi first. After authorization, **Tailnet ready**
+   means the peer route is up. AllScan still needs a trusted certificate,
+   a matching server name and a valid account. Check for **SIGNED IN**.
+   If login fails, reopen **Web setup** and correct both fields.
+7. Vehicle Mode restores a saved session or uses the encrypted login if
+   the session is missing or expired at startup. Turning it off pauses
+   automatic login. Use **Forget AllScan login** to remove it. Changing
+   the hub, connection mode or TLS settings clears the prior login.
+   A touchscreen login saves a session only. Remove an older web login
+   before switching accounts.
+
+The encryption key is stored on the device along with Wi-Fi and identity
+data. Someone with physical access could recover the password. Use a
+dedicated account and revoke access if the board is lost. Do not operate
+while driving.
+
+## Version 0.12.0 beta
+
+Adds touchscreen certificate approval and optional setup login, removes the stale Tailscale waiting notice and
+shortens the home title to fit alongside the Vehicle Mode button.
 
 ## Controls
 

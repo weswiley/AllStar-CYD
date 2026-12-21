@@ -48,13 +48,18 @@ button{background:#64ebcf;color:#082033;font-weight:bold;border:none;padding:16p
 <div class="tail"><label>Hub Tailscale IPv4 address<input name="ip" placeholder="100.x.y.z" value="@ip"></label>
 <label>Controller name on Tailscale<input name="device" maxlength="32" value="@device" autocapitalize="none"></label>
 <p>After restart scan the approval QR on the controller. Use the same tailnet as the hub. Allow TCP 443 to the hub. No auth key needed.</p></div>
-<details><summary>HTTPS trust</summary><p>Default is public CA verification. If needed, supply the DNS name on the certificate and paste a verified public CA or self-signed PEM certificate. Never enter a private key. Blank PEM keeps existing trust.</p>
+<p>For a self-signed server, verify the SHA-256 fingerprint on the touchscreen after restart. No certificate upload is required.</p>
+<details><summary>Advanced HTTPS trust</summary><p>Default is public CA verification. If needed, supply the DNS name on the certificate and paste a verified public CA or self-signed PEM certificate. Never enter a private key. Blank PEM keeps existing trust.</p>
 <label>Certificate DNS name<input name="tls" value="@tls" maxlength="95"></label>
 <textarea name="pem" rows="4" maxlength="2303" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
 <label><input type="checkbox" name="resetca"> Restore public CA trust</label></details>
 <p>Changing the hub, trust or connection settings clears saved AllScan login. HTTPS and /allscan/ are required.</p>
+</fieldset><fieldset><legend>AllScan login (optional)</legend>
+<p>Use only on your private setup Wi-Fi. Enter both fields to save an encrypted login and turn on Vehicle Mode. Leave both blank to keep the login for this hub.</p>
+<label>AllScan username<input name="asuser" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+<label>AllScan password<input name="aspass" type="password" maxlength="63" autocomplete="new-password"></label>
 <label><input type="checkbox" name="car" @car> Vehicle Mode</label>
-<p>Automatically open AllScan and restore a saved login. Sign in on the touchscreen if needed.</p>
+<p>Sign in automatically after restart. Turning this off pauses saved login. Use Forget AllScan login on the touchscreen to remove it.</p>
 <label><input type="checkbox" name="swap" @swap> Switch favorites on connect</label>
 <p>The hub and its full block of ten consecutive node numbers are protected.</p>
 <label>Brightness<select name="light"><option value="0" @l0>Day</option><option value="1" @l1>Dim</option><option value="2" @l2>Night</option></select></label></fieldset>
@@ -148,12 +153,31 @@ void save() {
   tls.toCharArray(trial.site.tlsName,sizeof trial.site.tlsName);
   if (!server.hasArg("resetca")) {
     if (pem.length()) (pem+"\n").toCharArray(trial.site.certificate,sizeof trial.site.certificate);
-    else strlcpy(trial.site.certificate,site.certificate,sizeof trial.site.certificate);
+    else if (!strcmp(site.host,url.substring(8,url.length()-9).c_str()) &&
+             !strcmp(site.node,trial.site.node) && !strcmp(site.tlsName,trial.site.tlsName) &&
+             site.tailscale==ts)
+      strlcpy(trial.site.certificate,site.certificate,sizeof trial.site.certificate);
   }
   name.toCharArray(trial.wifi.name,sizeof trial.wifi.name);
   pass.toCharArray(trial.wifi.password,sizeof trial.wifi.password);
   url.substring(8,url.length()-9).toCharArray(trial.site.host,sizeof trial.site.host);
-  trial.car=server.hasArg("car");
+  const String &user=server.arg("asuser"), &password=server.arg("aspass");
+  trial.replaceLogin=user.length() || password.length();
+  if (trial.replaceLogin) {
+    if (!clean(user,1,32) || !clean(password,1,63) ||
+        strlen(user.c_str())!=user.length() || strlen(password.c_str())!=password.length()) {
+      explicit_bzero(&trial,sizeof trial);
+      return reply(400,"Enter both AllScan fields (username up to 32 bytes, password up to 63) or leave both blank.");
+    }
+    vehicle::Login login{};
+    user.toCharArray(login.user,sizeof login.user);
+    password.toCharArray(login.pass,sizeof login.pass);
+    if (!vehicle::seal(login,trial.login,trial.site)) {
+      explicit_bzero(&trial,sizeof trial);
+      return reply(500,"Cannot protect AllScan login. Settings not saved.");
+    }
+  }
+  trial.car=trial.replaceLogin || server.hasArg("car");
   trial.switching=server.hasArg("swap");
   trial.brightness=level.toInt();
   bool ok=prefs->putBytes("webTrial",&trial,sizeof trial)==sizeof trial;

@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include "site_config.h"
 #include <Preferences.h>
 
 namespace vehicle {
@@ -10,6 +11,16 @@ struct Session {
   bool expired() const;
   void wipe() { explicit_bzero(this,sizeof *this); }
 };
+struct Login {
+  char user[33], pass[64];
+  ~Login(){ explicit_bzero(this,sizeof *this); }
+};
+struct LockedLogin { uint8_t iv[12], cipher[sizeof(Login)], tag[16]; };
+bool seal(Login &login,LockedLogin &box,const Site &target);
+bool unlock(Login &login,LockedLogin &box,const Site &target);
+bool replace(Login &login);
+bool hasLogin();
+bool readLogin(Login &login);
 void begin(Preferences &store);
 bool enabled();
 bool enable(bool on);

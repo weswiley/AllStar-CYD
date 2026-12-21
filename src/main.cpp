@@ -8,6 +8,7 @@
 #include "tls_memory.h"
 #include "setup_portal.h"
 #include "hub.h"
+#include "trust.h"
 #include "vehicle.h"
 #include "esp_rom_crc.h"
 
@@ -21,7 +22,7 @@ constexpr uint8_t levels[]={255,130,45};
 const char *brightnessName[]={"Day","Dim","Night"};
 Calibration cal{};
 int step;
-enum Screen { WEB_SETUP, TAIL_QR, CAL, HOME, SCAN, LIST, KEYS, JOIN, FORGET, HUB, LOADING, CHOOSE, OPTIONS, DROP_GROUP, VEHICLE, ERASE_LOGIN, MANUAL, MANUAL_ACTION, MANUAL_CONFIRM };
+enum Screen { CERT_CONFIRM, WEB_SETUP, TAIL_QR, CAL, HOME, SCAN, LIST, KEYS, JOIN, FORGET, HUB, LOADING, CHOOSE, OPTIONS, DROP_GROUP, VEHICLE, ERASE_LOGIN, MANUAL, MANUAL_ACTION, MANUAL_CONFIRM };
 Screen screen;
 enum Entry { NETWORK, USERNAME, PASSWORD };
 Entry entry=NETWORK;
@@ -162,7 +163,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD Community 0.11.0");
+  title(HOME,"AllStar-CYD 0.12.0");
   label(9,32,"Hub "+String(site.node));
   button(230,0,90,49,vehicle::enabled()?"Car ON":"Car OFF",vehicle::enabled());
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -177,7 +178,7 @@ void home() {
 }
 void vehicleMenu() {
   title(VEHICLE,"Vehicle Mode");
-  label(9,38,vehicle::saved()?"Encrypted session saved":"No saved session",mint,1);
+  label(9,38,vehicle::saved()?"Encrypted login saved":"No saved session",mint,1);
   button(0,52,320,46,vehicle::enabled()?"Vehicle Mode ON":"Vehicle Mode OFF",vehicle::enabled());
   button(0,98,320,46,"Dashboard");
   button(0,144,320,46,"Forget AllScan login");
@@ -310,10 +311,11 @@ void loading() {
 void openDashboard() {
   if (!configured()) { notice="Use Web setup first"; return home(); }
   if (!online || !vpn::ready()) {
-    notice=online?"Waiting for Tailscale":"Connect Wi-Fi first";
-    autoOpen=vehicle::enabled();
+    notice=online?"":"Connect Wi-Fi first";
+    autoOpen=online || vehicle::enabled();
     return home();
   }
+  notice="";
   if (vehicle::enabled()) hub::resumeVehicle();
   else hub::refresh();
   loading();
@@ -371,7 +373,31 @@ void linkedNodes(const hub::Snapshot &v,bool automatic) {
   button(156,196,104,44,"Refresh");
   button(260,196,60,44,">",linkPage+1<pages);
 }
+uint32_t promptAt;
 void hubScreen(bool automatic=false) {
+  if (const char *fingerprint=trust::pending()) {
+    deferred=false;
+    autoOpen=false;
+    wipeLogin();
+    hub::clear();
+    title(CERT_CONFIRM,trust::changed()?"Certificate changed":"Trust AllScan?");
+    label(8,34,String(site.host).substring(0,50),mint,1);
+    label(8,44,String(site.host).substring(50),mint,1);
+    label(8,58,"Compare SHA-256 with your server",ST77XX_WHITE,1);
+    for (int row=0;row<4;++row) {
+      String line;
+      for (int col=0;col<16;++col) {
+        if (col && !(col%4)) line+=" ";
+        line+=fingerprint[row*16+col];
+      }
+      label(22,74+row*20,line,mint);
+    }
+    label(8,160,trust::changed()?"Replacing clears saved login":"Only trust if all digits match",ST77XX_YELLOW,1);
+    button(0,182,156,58,"Cancel");
+    button(160,182,160,58,trust::changed()?"Replace":"Trust",true);
+    promptAt=millis();
+    return;
+  }
   const auto &v=hub::view();
   static hub::Snapshot previous{};
   lastPoll=millis();
@@ -503,6 +529,19 @@ void press(Point p) {
   if (!cal.map(p,xy) || xy.x<0 || xy.y<0 || xy.x>=320 || xy.y>=240) return;
   int x=xy.x, y=xy.y;
   switch (screen) {
+    case CERT_CONFIRM:
+      if (y<182 || millis()-promptAt<1000) return;
+      if (x<160) {
+        trust::decline();
+        notice="Trust declined - restart to retry";
+        return home();
+      }
+      if (!storage || !trust::accept(prefs)) {
+        trust::decline();
+        notice="Check connection and Web setup";
+        return home();
+      }
+      return openDashboard();
     case LOADING: break;
     case TAIL_QR:
       if (x>=232 && y>=177) { qrHidden=true; home(); }
@@ -781,7 +820,10 @@ void tick() {
           prefs.putBytes("wifi",&candidate,sizeof candidate)==sizeof candidate);
         if (ok) saved=candidate;
         candidate={};
-        ok=ok && vpn::configure(trialSettings.site) &&
+        vehicle::Login login{};
+        bool change=trialSettings.replaceLogin;
+        ok=ok && (!change || vehicle::unlock(login,trialSettings.login,trialSettings.site)) &&
+          vpn::configure(trialSettings.site) && (!change || vehicle::replace(login)) &&
           vehicle::enable(trialSettings.car) && prefs.putBool("switchFav",trialSettings.switching) &&
           prefs.putUChar("brightness",trialSettings.brightness);
         if (ok) {
@@ -824,7 +866,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.11.0");
+  Serial0.println("AllStar-CYD Community 0.12.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -840,7 +882,7 @@ void setup() {
   lcd.setRotation(1);
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD Community 0.11.0");
+  title(HOME,"AllStar-CYD 0.12.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -882,6 +924,7 @@ void loop() {
   if (polling && !hub::busy()) {
     polling=false;
     hubScreen(true);
+    if (screen==CERT_CONFIRM) return;
     lcd.fillRect(300,4,18,14,bg);
     if (deferred && WiFi.status()==WL_CONNECTED) press(deferredTap);
     deferred=false;
@@ -892,7 +935,7 @@ void loop() {
     wipeLogin();
     hub::clear();
     autoOpen=vehicle::enabled();
-    notice="Waiting for Tailscale";
+    notice="";
     home();
   }
   if (screen==HUB && !polling && millis()-lastPoll>=(hub::view().count<0?20000u:5000u) &&

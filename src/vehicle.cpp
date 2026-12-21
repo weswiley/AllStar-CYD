@@ -17,7 +17,9 @@ struct Envelope {
   uint8_t iv[12], cipher[sizeof(Session)], tag[16];
 };
 static_assert(sizeof(Session)==209 && sizeof(Envelope)==237);
-bool crypt(bool writing,Envelope &box,Session &plain) {
+template<class Box,class Plain>
+bool crypt(bool writing,Box &box,Plain &plain,const unsigned char *aad=context,size_t len=sizeof context) {
+  static_assert(sizeof plain==sizeof box.cipher);
   uint8_t key[32]{};
   if (!prefs) return false;
   if (writing && !prefs->isKey(keyName)) {
@@ -41,10 +43,10 @@ bool crypt(bool writing,Envelope &box,Session &plain) {
   if (!rc && writing) {
     esp_fill_random(box.iv,sizeof box.iv);
     rc=mbedtls_gcm_crypt_and_tag(&g,MBEDTLS_GCM_ENCRYPT,sizeof plain,
-       box.iv,sizeof box.iv,context,sizeof context,data,box.cipher,sizeof box.tag,box.tag);
+       box.iv,sizeof box.iv,aad,len,data,box.cipher,sizeof box.tag,box.tag);
   } else if (!rc) {
     rc=mbedtls_gcm_auth_decrypt(&g,sizeof plain,box.iv,sizeof box.iv,
-       context,sizeof context,box.tag,sizeof box.tag,box.cipher,data);
+       aad,len,box.tag,sizeof box.tag,box.cipher,data);
   }
   mbedtls_gcm_free(&g);
   return rc==0;
@@ -64,8 +66,28 @@ bool enable(bool on) {
   active=on;
   return true;
 }
+bool hasLogin(){ return prefs && prefs->isKey("asLogin"); }
+bool seal(Login &login,LockedLogin &box,const Site &target) {
+  return WiFi.getMode()!=WIFI_OFF &&
+    crypt(true,box,login,reinterpret_cast<const unsigned char*>(&target),sizeof target);
+}
+bool unlock(Login &login,LockedLogin &box,const Site &target) {
+  return crypt(false,box,login,reinterpret_cast<const unsigned char*>(&target),sizeof target)
+    && login.user[0] && login.pass[0] && !login.user[32] && !login.pass[63];
+}
+bool readLogin(Login &login) {
+  LockedLogin box{};
+  return hasLogin() && prefs->getBytes("asLogin",&box,sizeof box)==sizeof box && unlock(login,box,site);
+}
+bool replace(Login &login) {
+  LockedLogin box{};
+  Login check{};
+  return forget() && seal(login,box,site) &&
+    prefs->putBytes("asLogin",&box,sizeof box)==sizeof box && readLogin(check) &&
+    !strcmp(login.user,check.user) && !strcmp(login.pass,check.pass);
+}
 bool saved() {
-  return prefs && (prefs->isKey(record) || (mounted && SPIFFS.exists(path)));
+  return prefs && (hasLogin() || prefs->isKey(record) || (mounted && SPIFFS.exists(path)));
 }
 bool load(Session &s) {
   s.wipe();
@@ -113,6 +135,7 @@ bool save(const Session &s) {
 bool forget() {
   if (!prefs) return false;
   bool ok=enable(false);
+  if (hasLogin()) ok=prefs->remove("asLogin") && ok;
   if (prefs->isKey(keyName)) ok=prefs->remove(keyName) && ok;
   if (prefs->isKey(record)) ok=prefs->remove(record) && ok;
   if (mounted && SPIFFS.exists(path)) ok=SPIFFS.remove(path) && ok;
