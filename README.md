@@ -68,6 +68,20 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.17.0 beta
+
+Tap a favorite to show its controls below the grid. Yellow marks a selection
+or pending link, green a connected favorite and teal a monitor link. The
+controller ignores repeat taps during a request. After an unconfirmed
+result, check **Links** before deciding whether to try again.
+
+The native grid uses the most recent AllScan TouchGUI favorites. Before
+sending a command the controller checks permission, favorites and current
+links. It checks status immediately after the command, with up to two
+extra reads if the transition is still pending. These reads never resend
+commands. The last confirmation normally skips the duplicate TouchGUI
+download. Serial output includes total worker time in milliseconds.
+
 ## Version 0.16.1 beta
 
 Open **Settings → AllScan** to distinguish a saved web login from a

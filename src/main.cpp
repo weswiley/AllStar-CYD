@@ -168,7 +168,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.16.1");
+  title(HOME,"AllStar-CYD 0.17.0");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -417,7 +417,7 @@ void linkedNodes(const hub::Snapshot &v,bool automatic) {
   button(260,196,60,44,">",linkPage+1<pages);
 }
 uint32_t promptAt;
-void hubScreen(bool automatic=false) {
+void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nullptr) {
   if (const char *fingerprint=trust::pending()) {
     deferred=false;
     autoOpen=false;
@@ -464,7 +464,7 @@ void hubScreen(bool automatic=false) {
   spokes+=valid?String(__builtin_popcount(v.spokes)):String("?");
   label(6,26,spokes,mint,1);
   label(213,26,switching?"Switch ON":"Switch OFF",ST77XX_WHITE,1);
-  label(6,39,v.status?v.status:"No data",ST77XX_YELLOW,1);
+  label(6,39,message?message:(v.status?v.status:"No data"),ST77XX_YELLOW,1);
   int pages=max(1,(v.favorites.size+3)/4);
   if (favPage>=pages) favPage=0;
   for (int i=0;i<4;++i) {
@@ -475,14 +475,19 @@ void hubScreen(bool automatic=false) {
     bool active=v.active&(1u<<j);
     char mode=v.modes[j];
     bool locked=hub::protectedNode(c.node);
-    uint16_t fill=locked?0x39C7:!active?panel:mode=='C'?0x7240:mode=='R'?0x21AE:0x0269;
+    bool yellow=(highlight&(1u<<j)) || (active && mode=='C');
+    uint16_t fill=locked?0x39C7:yellow?ST77XX_YELLOW:!active?panel:mode=='R'?0x21AE:0x0344;
     lcd.fillRoundRect(x+2,y+1,156,50,5,fill);
     String call=visible(c.call);
     bool hasCall=call.length() && call!="-";
-    tileLine(x,y+(hasCall?3:15),String(c.node),ST77XX_WHITE);
-    if (hasCall) tileLine(x,y+27,call,locked?ST77XX_YELLOW:mint);
+    tileLine(x,y+(hasCall?3:15),String(c.node),yellow?bg:ST77XX_WHITE);
+    if (hasCall) tileLine(x,y+27,call,yellow?bg:locked?ST77XX_YELLOW:mint);
   }
   if (valid && !v.favorites.size) centered(0,86,320,"No favorites",mint,2);
+  if (message) {
+    lcd.fillRect(0,156,320,84,bg);
+    return;
+  }
   button(0,156,64,40,"<",favPage>0);
   button(64,156,124,40,"Manual",true);
   button(188,156,68,40,String(favPage+1)+"/"+String(pages));
@@ -502,21 +507,24 @@ void options() {
 void choose(int i) {
   selected=i;
   const auto &v=hub::view();
-  const auto &c=v.favorites.rows[i];
-  title(CHOOSE,"");
-  centered(0,6,320,String(c.node),ST77XX_WHITE,3);
-  centered(0,35,320,visible(c.call),mint,3);
   bool linked=v.active&(1u<<i);
-  const char *linkState=v.modes[i]=='C'?"Connecting":v.modes[i]=='R'?"Monitor":"Linked";
-  label(8,70,linked?linkState:switching?
-        "Replace other linked favorites":"Keep other favorites connected",ST77XX_WHITE,1);
-  label(8,92,"Protected nodes skipped",mint);
-  if (linked) button(0,128,320,60,"Disconnect");
+  hubScreen(false,1u<<i,linked?"Selected link - disconnect?":
+    switching?"Switch favorites - protected nodes skipped":"Keep other favorites connected");
+  screen=CHOOSE;
+  if (linked) button(0,156,320,42,"Disconnect");
   else {
-    button(0,128,160,60,"Connect",true);
-    button(160,128,160,60,"Monitor");
+    button(0,156,160,42,"Connect",true);
+    button(160,156,160,42,"Monitor");
   }
-  button(0,188,320,52,"Cancel");
+  button(0,198,320,42,"Cancel");
+}
+void showCommand(unsigned mask,const char *action) {
+  // Render from the last published snapshot before starting the worker.
+  // LOADING ignores additional taps without replacing the grid.
+  hubScreen(false,mask,action);
+  centered(0,170,320,action,mint,2);
+  centered(0,208,320,"Protected nodes skipped",ST77XX_WHITE,1);
+  screen=LOADING;
 }
 void keys();
 void signIn() {
@@ -742,15 +750,18 @@ void press(Point p) {
     case MANUAL_CONFIRM:
       if (y<165 || y>=231) break;
       if (x<160) return manualPad();
+      showCommand(0,manualAction==hub::Action::Drop?"Disconnecting...":"Connecting...");
       hub::manual(hub::parseNumber(digits),manualAction);
-      return loading();
+      return;
     case CHOOSE:
-      if (y>=188) return hubScreen();
-      if (y>=128) {
+      if (y>=198) return hubScreen();
+      if (y>=156) {
         auto cmd=(hub::view().active&(1u<<selected))?hub::Action::Drop:
                  x<160?hub::Action::Connect:hub::Action::Monitor;
+        showCommand(1u<<selected,cmd==hub::Action::Drop?"Disconnecting...":
+                    cmd==hub::Action::Monitor?"Monitoring...":"Connecting...");
         hub::control(selected,cmd,switching);
-        return loading();
+        return;
       }
       break;
     case OPTIONS:
@@ -780,8 +791,9 @@ void press(Point p) {
     case DROP_GROUP:
       if (y<156 || y>=228) break;
       if (x<160) return hubScreen();
+      showCommand(hub::view().active,"Disconnecting...");
       hub::control(-1,hub::Action::DropFavorites,false);
-      return loading();
+      return;
     case HOME:
       if (vpn::qrSize() && y>=96 && y<140) { qrHidden=false; return showTailQR(); }
       if (y>=166) return x<160?openDashboard():settingsMenu();
@@ -943,7 +955,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.16.1");
+  Serial0.println("AllStar-CYD Community 0.17.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -967,7 +979,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.16.1");
+  title(HOME,"AllStar-CYD 0.17.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {

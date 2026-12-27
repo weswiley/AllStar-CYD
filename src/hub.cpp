@@ -341,7 +341,7 @@ bool rejectSession() {
   checkAccess=true;
   return true;
 }
-const char *fetch() {
+const char *fetch(bool statusOnly=false) {
   snapshot={};
   snapshot.count=-1;
   manualLinked=false;
@@ -390,8 +390,9 @@ const char *fetch() {
       savePending=true;
     }
     if (session.valid() && session.expired() && rejectSession()) continue;
-    if (syncRequested || checkAccess || !checkedAt || millis()-checkedAt>60000 ||
-        pending.action!=Action::None) {
+    // Always recheck access and the catalog before control. A read-only
+    // confirmation can reuse this job's catalog until the normal sync is due.
+    if ((!statusOnly && syncRequested) || checkAccess || !checkedAt || millis()-checkedAt>60000) {
       auto before=atoll(session.expiry);
       const char *reason=nullptr;
       int access=permission(reason);
@@ -478,10 +479,13 @@ const char *execute() {
     bool connect=pending.action==Action::Connect;
     if (connect==manualLinked) return connect?"Already linked":"Node not linked";
     if (!sendOne(pending.target,pending.action)) return "Manual request unconfirmed";
-    delay(750);
-    status=fetch();
-    if (snapshot.count<0) return status;
-    if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
+    for (int pass=0;pass<3;++pass) {
+      if (pass) delay(250*pass);
+      status=fetch(true);
+      if (snapshot.count<0) return status;
+      if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
+      if (manualLinked==connect) break;
+    }
     if (manualLinked!=connect) return "Sent - check link status";
     return connect?"Manual node linked":"Manual node disconnected";
   }
@@ -491,26 +495,44 @@ const char *execute() {
     if (!removing) continue;
     if (!sendOne(catalog.rows[i].node,Action::Drop)) return "Drop unconfirmed";
     expected&=~bit;
-    delay(650);
-    status=fetch();
-    if (snapshot.count<0) return status;
-    if (!catalog.sameNodes(published.favorites)) return "Favorites changed - stopped";
-    if (snapshot.active!=expected || !retained(requiredSpokes,snapshot.spokes))
-      return "Switch stopped - check links";
-    requiredSpokes|=snapshot.spokes;
+    // Only retry the status read if the removed favorite is still present.
+    // A further command requires a fresh catalog and permission check.
+    bool more=pending.target || (expected & pending.dropMask);
+    for (int pass=0;pass<3;++pass) {
+      if (pass) delay(250*pass);
+      status=fetch(!more || pass>0);
+      if (snapshot.count<0) return status;
+      if (!catalog.sameNodes(published.favorites)) return "Favorites changed - stopped";
+      if ((snapshot.active&~bit)!=expected || !retained(requiredSpokes,snapshot.spokes))
+        return "Switch stopped - check links";
+      requiredSpokes|=snapshot.spokes;
+      if (!(snapshot.active&bit)) break;
+    }
+    if (snapshot.active!=expected) return "Disconnect unconfirmed - check links";
+    if (more && (!session.valid() || checkAccess)) return "Sign in first";
   }
   if (!pending.target) return pending.action==Action::Drop?"Favorite disconnected":"Favorites disconnected";
   if (!sendOne(pending.target,pending.action)) return "Request unconfirmed";
-  delay(750);
-  status=fetch();
-  if (snapshot.count<0) return status;
-  if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
-  for (int i=0;i<catalog.size;++i) if (catalog.rows[i].node==pending.target &&
-      (snapshot.active&(1u<<i))) return "Favorite listed";
-  return "Sent - awaiting link";
+  for (int pass=0;pass<3;++pass) {
+    if (pass) delay(250*pass);
+    status=fetch(true);
+    if (snapshot.count<0) return status;
+    if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
+    for (int i=0;i<catalog.size;++i) if (catalog.rows[i].node==pending.target &&
+        (snapshot.active&(1u<<i))) {
+      if (snapshot.modes[i]=='C') break;
+      return snapshot.modes[i]=='R'?"Monitoring":"Connected";
+    }
+  }
+  return "Link unconfirmed - check Links";
 }
 void worker(void *) {
+  uint32_t start=millis();
   snapshot.status=execute();
+  if (pending.action!=Action::None) {
+    Serial0.printf("Hub control elapsed %lu ms\n",(unsigned long)(millis()-start));
+    if (snapshot.count<0) snapshot.favorites=published.favorites;
+  }
   explicit_bzero(form,sizeof form);
   snapshot.signedIn=session.valid() && !checkAccess && !session.expired() && snapshot.count>=0;
   if (published.signedIn!=snapshot.signedIn || syncRequested) Serial0.println(snapshot.signedIn?"Hub Dashboard signed in":"Hub Dashboard not signed in");
