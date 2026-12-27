@@ -7,6 +7,8 @@
 #include "lwip/netif.h"
 #include "qrcodegen.h"
 #include "esp_rom_crc.h"
+extern "C" unsigned cyd_requested_region(void);
+extern "C" unsigned cyd_advertised_region(void);
 extern "C" bool cyd_peer_ready(microlink_t *,uint32_t,bool,int *);
 
 namespace vpn {
@@ -120,6 +122,18 @@ void tick(bool connected) {
     case ML_STATE_CONNECTED: break;
     default: return show("Connecting");
   }
+  static unsigned previous=0, relay=0;
+  static uint32_t switched=0;
+  unsigned requested=cyd_requested_region(), current=cyd_advertised_region();
+  if (requested!=previous) {
+    previous=requested;
+    switched=now;
+    Serial0.printf("Tailnet requesting relay %u\n",requested);
+  }
+  if (current!=relay) {
+    relay=current;
+    Serial0.printf("Tailnet preferred relay %u\n",current);
+  }
   // A first handshake can itself bring the netif link up.
   static uint32_t lastRequest=0;
   bool request=!lastRequest || now-lastRequest>=8000;
@@ -130,7 +144,7 @@ void tick(bool connected) {
       Serial0.printf("Tailnet handshake queue rc=%d\n",queued);
     }
     available=false;
-    return show("Waiting for hub peer");
+    return show(requested && now-switched<12000?"Switching relay":"Waiting for hub peer");
   }
   ifreq iface{};
   available=route(iface);

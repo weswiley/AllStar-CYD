@@ -68,6 +68,23 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.16.0 beta
+
+With **Use Tailscale** enabled, AllScan stays on the tunnel. After the
+control connection is established, the controller gives the hub handshake
+32 seconds. If no usable session appears, it requests the hub's advertised
+relay region when available and different. Further attempts rotate through
+eligible regions in the Tailscale map at 60-second intervals. The controller
+skips regions marked Avoid and nodes used only for STUN. If there is no
+alternative, the current region stays selected.
+
+**Switching relay** indicates an attempt. **Tailnet ready** requires a
+working peer session and tunnel interface. A working session stops the
+rotation. Bad credentials, certificate errors and HTTP failures do not
+trigger a switch. Changing relay cannot fix a missing peer, expired device
+authorization or denied access. Selection is in memory and starts over
+on reboot. Enrollment and the saved server address remain unchanged.
+
 ## Version 0.15.0 beta
 
 Tap **Settings** from Home or the dashboard. Browsing settings does not

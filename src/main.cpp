@@ -168,7 +168,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.15.0");
+  title(HOME,"AllStar-CYD 0.16.0");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -943,7 +943,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.15.0");
+  Serial0.println("AllStar-CYD Community 0.16.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -967,7 +967,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.15.0");
+  title(HOME,"AllStar-CYD 0.16.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
