@@ -484,10 +484,9 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
     if (hasCall) tileLine(x,y+27,call,yellow?bg:locked?ST77XX_YELLOW:mint);
   }
   if (valid && !v.favorites.size) centered(0,86,320,"No favorites",mint,2);
-  if (message) {
-    lcd.fillRect(0,156,320,84,bg);
-    return;
-  }
+  // Clear gaps and rounded corners left by the previous screen.
+  lcd.fillRect(0,156,320,84,bg);
+  if (message) return;
   button(0,156,64,40,"<",favPage>0);
   button(64,156,124,40,"Manual",true);
   button(188,156,68,40,String(favPage+1)+"/"+String(pages));

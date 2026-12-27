@@ -70,6 +70,9 @@ while driving.
 
 ## Version 0.19.0 beta
 
+The dashboard clears both bottom rows before drawing controls so text from
+the previous screen cannot show through between buttons.
+
 After a command, the controller follows the same AllScan status stream for
 up to two seconds after the first pending update. A confirmed change ends
 the wait immediately. If still pending, it makes one final read-only status
