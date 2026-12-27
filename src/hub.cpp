@@ -28,8 +28,23 @@ Catalog catalog{};
 bool syncRequested, manualLinked;
 struct Request {
   struct ifreq iface{};
+  char bound[IFNAMSIZ]{};
   vehicle::Session issued{};
-  bool stream=false;
+  bool stream=false, closeRequested=false, reusable=false;
+  bool reused=false;
+  const char *stage=nullptr;
+  uint32_t start=0, opened=0, headers=0;
+  void finish() {
+    if (stage && pending.action!=Action::None) {
+      const uint32_t total=millis()-start;
+      const uint32_t h=headers?headers:total;
+      const uint32_t o=opened?opened:h;
+      Serial0.printf("Hub timing %s %s open=%lu headers=%lu body=%lu ms\n",
+          stage,reused?"reuse":"new",(unsigned long)o,(unsigned long)(h-o),(unsigned long)(total-h));
+    }
+    stage=nullptr;
+    start=opened=headers=0;
+  }
   const char *failure=nullptr;
   int fail(const char *stage,const char *cause,int code) {
     int tls=0, flags=0, socketError=0;
@@ -44,8 +59,14 @@ struct Request {
   }
   esp_http_client_handle_t client=nullptr;
   char cookie[480]{};
-  ~Request() {
+  ~Request() { reset(); }
+  void reset() {
+    finish();
     if (client) esp_http_client_cleanup(client);
+    client=nullptr;
+    reusable=false;
+    failure=nullptr;
+    closeRequested=stream=false;
     explicit_bzero(cookie,sizeof cookie);
     issued.wipe();
   }
@@ -63,6 +84,8 @@ esp_err_t header(esp_http_client_event_t *e) {
   if (e->event_id!=HTTP_EVENT_ON_HEADER || !e->header_key || !e->header_value) return ESP_OK;
   Request &req=*static_cast<Request*>(e->user_data);
   auto v=e->header_value;
+  if (!strcasecmp(e->header_key,"Connection") && !strcasecmp(v,"close"))
+    req.closeRequested=true;
   if (!strcasecmp(e->header_key,"Content-Type"))
     req.stream=!strncasecmp(v,"text/event-stream",17);
   if (!strcasecmp(e->header_key,"Set-Cookie")) {
@@ -73,7 +96,25 @@ esp_err_t header(esp_http_client_event_t *e) {
   return ESP_OK;
 }
 
-// No redirects. Credentials go only to the verified personal hub.
+// One worker owns the handle. Never pool across user actions, sockets
+// with unread stream data, login attempts, or changes of tunnel interface.
+Request channel;
+constexpr bool canReuse(bool complete,bool closeRequested,int bytes,int64_t declared,bool chunked,bool drained) {
+  return complete && !closeRequested && bytes>0 && (chunked?drained:declared==bytes);
+}
+static_assert(canReuse(true,false,4093,4093,false,false));
+static_assert(canReuse(true,false,52,-1,true,true));
+static_assert(!canReuse(true,true,52,52,false,true));
+static_assert(!canReuse(false,false,52,52,false,true));
+static_assert(!canReuse(true,false,52,100,false,true));
+static_assert(!canReuse(true,false,52,-1,true,false));
+void finishFinite(Request &r,int bytes,bool drained) {
+  r.finish();
+  r.reusable=canReuse(esp_http_client_is_complete_data_received(r.client),r.closeRequested,
+    bytes,esp_http_client_get_content_length(r.client),esp_http_client_is_chunked_response(r.client),drained);
+}
+
+// No redirects. Only an idempotent GET may reuse an existing socket.
 int openRequest(Request &r,bool login,const char *command=nullptr,bool permissions=false) {
   const char *stage=login?"Login":permissions?"Permission":command?"Command":"Status";
   if (!configured() || !vpn::ready()) return r.fail(stage,"VPN unavailable",-1);
@@ -96,7 +137,28 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   c.event_handler=header;
   c.user_data=&r;
   c.method=(login||command)?HTTP_METHOD_POST:HTTP_METHOD_GET;
-  auto h=r.client=esp_http_client_init(&c);
+  const bool reuse=!login && !command && r.client && r.reusable &&
+      (!vpn::enabled() || !strcmp(r.iface.ifr_name,r.bound));
+  if (!reuse) r.reset();
+  r.start=millis();
+  r.stage=stage;
+  r.reused=reuse;
+  r.reusable=false;
+  if (reuse) {
+    r.issued.wipe();
+    r.closeRequested=r.stream=false;
+    esp_http_client_delete_header(r.client,"Cookie");
+    esp_http_client_delete_header(r.client,"Content-Type");
+    if (esp_http_client_set_url(r.client,url)!=ESP_OK ||
+        esp_http_client_set_method(r.client,HTTP_METHOD_GET)!=ESP_OK) {
+      r.reset();
+      return openRequest(r,false,nullptr,permissions);
+    }
+  } else {
+    strlcpy(r.bound,r.iface.ifr_name,sizeof r.bound);
+    r.client=esp_http_client_init(&c);
+  }
+  auto h=r.client;
   if (!h) return r.fail(stage,"HTTP init failed",-1);
   if (login || command) {
     if (esp_http_client_set_header(h,"Content-Type","application/x-www-form-urlencoded")!=ESP_OK) return r.fail(stage,"Form setup failed",-1);
@@ -109,6 +171,11 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   const char *body=login?form:command;
   int length=body?strlen(body):0;
   int rc=esp_http_client_open(h,length);
+  r.opened=millis()-r.start;
+  if (rc!=ESP_OK && reuse) {
+    r.reset();
+    return openRequest(r,false,nullptr,permissions);
+  }
   if (permissions || login || rc!=ESP_OK) tlsMemory::report();
   if (rc!=ESP_OK) {
     int result=r.fail(stage,login?"Login connection failed":
@@ -124,6 +191,11 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
     if (rc!=length) return r.fail(stage,login?"Login send failed":"Command send failed",rc);
   }
   rc=esp_http_client_fetch_headers(h);
+  if (rc<0 && reuse) {
+    r.reset();
+    return openRequest(r,false,nullptr,permissions);
+  }
+  r.headers=millis()-r.start;
   if (rc<0) return r.fail(stage,login?"Login response failed":
     permissions?"Permission response failed":command?"Command response failed":"Status response failed",rc);
   if (login || permissions) Serial0.printf("Hub %s HTTP %d\n",stage,esp_http_client_get_status_code(h));
@@ -232,6 +304,7 @@ const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit) {
   uint32_t since=millis();
   while (millis()-since<12000) {
     int n=esp_http_client_read(h,chunk,sizeof chunk);
+    if (n==-ESP_ERR_HTTP_EAGAIN) continue;
     if (n<=0) break;
     for (int i=0;i<n;++i) {
       char ch=chunk[i];
@@ -272,7 +345,7 @@ bool parseChannels(cJSON *items,Catalog &out) {
   return true;
 }
 int permission(const char *&reason) {
-  Request r;
+  Request &r=channel;
   int code=openRequest(r,false,nullptr,true);
   if (code==401 || code==403) { reason="Permission denied"; return -2; }
   if (code!=200) {reason=r.failure;return -1;}
@@ -280,14 +353,20 @@ int permission(const char *&reason) {
   char *page=static_cast<char*>(ps_malloc(limit+1));
   if (!page) return -1;
   int used=0, result=-1;
+  bool drained=false;
   uint32_t start=millis();
   while (used<limit && millis()-start<12000) {
-    int n=esp_http_client_read(r.client,page+used,min(1024,limit-used));
+    int want=min(1024,limit-used);
+    int n=esp_http_client_read(r.client,page+used,want);
+    drained=n>=0 && n<want;
     if (n<=0) break;
     used+=n;
-    page[used]=0;
+    if (drained && esp_http_client_is_complete_data_received(r.client)) break;
+  }
+  page[used]=0;
+  do {
     char *cfg=strstr(page,"window.simpleConfig = {");
-    if (!cfg || !strstr(cfg,"</script>")) continue;
+    if (!cfg || !strstr(cfg,"</script>")) break;
     char *data=strstr(cfg,"channels:");
     char expectedNode[40];
     snprintf(expectedNode,sizeof expectedNode,"localNode: \"%s\"",id);
@@ -302,9 +381,9 @@ int permission(const char *&reason) {
       result=access;
     }
     cJSON_Delete(array);
-    break;
-  }
+  } while(false);
   free(page);
+  finishFinite(r,used,drained);
   if (result==1 && r.issued.valid() && !r.issued.expired()) session=r.issued;
   return result;
 }
@@ -408,7 +487,7 @@ const char *fetch(bool statusOnly=false) {
       if (session.valid()) savePending|=before!=atoll(session.expiry);
     }
     snapshot.favorites=catalog;
-    Request r;
+    Request &r=channel;
     int code=openRequest(r,false);
     if (code<0) return r.failure?r.failure:"Status network error";
     if (code!=200 || !r.stream) {
@@ -420,7 +499,11 @@ const char *fetch(bool statusOnly=false) {
     constexpr size_t capacity=32768;
     char *line=static_cast<char*>(ps_malloc(capacity));
     if (!line) return "PSRAM unavailable";
+    // A live event stream never ends. Bound waits for a partial block,
+    // keeping the overall event deadline when the next packet is late.
+    esp_http_client_set_timeout_ms(r.client,250);
     const char *result=readEvents(r.client,line,capacity);
+    r.reset();
     free(line);
     if (snapshot.count<0) return result;
     if (rejected) return "Sign in again / check permissions";
@@ -456,10 +539,11 @@ bool sendOne(unsigned node,Action action) {
   snprintf(body,sizeof body,
     "localnode=%s&remotenode=%u&button=%s&perm=false&autodisc=false&automondisc=false",
     id,node,verb);
-  Request r;
+  Request &r=channel;
   if (openRequest(r,false,body)!=200) return false;
   char reply[256]{};
   int n=esp_http_client_read(r.client,reply,sizeof reply-1);
+  finishFinite(r,n,n>=0 && n<int(sizeof reply-1));
   char connected[48];
   snprintf(connected,sizeof connected,"Connect %s to ",id);
   const char *prefix=action==Action::Connect?connected:
@@ -529,8 +613,11 @@ const char *execute() {
 void worker(void *) {
   uint32_t start=millis();
   snapshot.status=execute();
+  channel.reset();
   if (pending.action!=Action::None) {
-    Serial0.printf("Hub control elapsed %lu ms\n",(unsigned long)(millis()-start));
+    const char *verb=pending.action==Action::Connect?"connect":pending.action==Action::Monitor?"monitor":
+                     pending.action==Action::Drop?"disconnect":"disconnect-favorites";
+    Serial0.printf("Hub control %s elapsed %lu ms\n",verb,(unsigned long)(millis()-start));
     if (snapshot.count<0) snapshot.favorites=published.favorites;
   }
   explicit_bzero(form,sizeof form);

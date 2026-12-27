@@ -68,6 +68,23 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.18.0 beta
+
+The controller can reuse a fully read HTTPS response's connection for a
+subsequent GET within the same action. The permission check and live link
+check still precede every control operation. Commands always use a fresh
+connection and are never automatically replayed. Each live status stream
+closes after its first nodes event. A partial stream read can return after
+250 ms while the overall event timeout remains 12 seconds.
+
+To compare timings, record the serial **Hub timing** lines at 115200 baud.
+Each line identifies a request type, new or reused connection, opening
+time (including sending the headers), time to response headers and body
+processing time in milliseconds. **Hub control** includes the action name
+and total worker time. Compare several successful runs over the same relay.
+The original v0.17.0 measurements include one connect at 9324 ms and one
+disconnect at 14004 ms. These are individual observations, not averages.
+
 ## Version 0.17.0 beta
 
 Tap a favorite to show its controls below the grid. Yellow marks a selection
