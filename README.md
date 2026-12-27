@@ -68,13 +68,27 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.15.0 beta
+
+Tap **Settings** from Home or the dashboard. Browsing settings does not
+restart the controller or start a setup network.
+
+- **Display** adjusts brightness, flips the screen and starts touch calibration.
+- **Wi-Fi** shows the saved network and IP. Choose another network or
+  confirm **Forget network** to remove the Wi-Fi profile.
+- **AllScan** toggles Vehicle Mode and favorite switching. Forgetting the
+  saved AllScan login requires confirmation and disables Vehicle Mode.
+- **Tailscale** shows connection status and any pending enrollment QR.
+  **Configure** asks before restarting into Web setup.
+- **Web setup** handles the server, credentials, trust and protected nodes.
+  **Cancel** returns to Settings. **Restart** temporarily disconnects Wi-Fi.
+
 ## Version 0.14.0 beta
 
-To mount the USB-C port on the opposite side, tap **Settings** on the
-dashboard, then **Car ON** or **Car OFF** in the upper right. Tap **Rotate**
-on the bottom row. The screen flips immediately and remembers the position
-after power loss. Tap **Rotate** again to switch back. Vehicle Mode can
-remain off.
+To mount the USB-C port on the opposite side, tap **Settings → Display →
+Rotate** in the current release. The screen flips immediately and remembers
+the position after power loss. Tap **Rotate** again to switch back. Vehicle
+Mode can remain off. In v0.14.0, Rotate is under **Car ON** or **Car OFF**.
 
 Alternatively, use **Web setup → Display → Rotate display 180°** and save.
 Existing installations keep their original orientation by default.

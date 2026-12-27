@@ -27,7 +27,7 @@ constexpr uint8_t levels[]={255,130,45};
 const char *brightnessName[]={"Day","Dim","Night"};
 Calibration cal{};
 int step;
-enum Screen { CERT_CONFIRM, WEB_SETUP, TAIL_QR, CAL, HOME, SCAN, LIST, KEYS, JOIN, FORGET, HUB, LOADING, CHOOSE, OPTIONS, DROP_GROUP, VEHICLE, ERASE_LOGIN, MANUAL, MANUAL_ACTION, MANUAL_CONFIRM };
+enum Screen { SETTINGS_MENU, DISPLAY_MENU, WIFI_MENU, TAIL_MENU, WEB_CONFIRM, CERT_CONFIRM, WEB_SETUP, TAIL_QR, CAL, HOME, SCAN, LIST, KEYS, JOIN, FORGET, HUB, LOADING, CHOOSE, OPTIONS, DROP_GROUP, VEHICLE, ERASE_LOGIN, MANUAL, MANUAL_ACTION, MANUAL_CONFIRM };
 Screen screen;
 enum Entry { NETWORK, USERNAME, PASSWORD };
 Entry entry=NETWORK;
@@ -144,7 +144,7 @@ void vpnRow() {
   lcd.fillRect(0,96,320,44,bg);
   label(8,102,"Tailscale",mint);
   label(8,125,displayedVpn,ST77XX_WHITE,1);
-  button(196,96,124,44,"Configure",true);
+  if (vpn::qrSize()) button(196,96,124,44,"Show QR",true);
 }
 bool qrHidden=false;
 uint32_t qrShown=0;
@@ -168,28 +168,65 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.14.0");
+  title(HOME,"AllStar-CYD 0.15.0");
   label(9,32,"Hub "+String(site.node));
-  button(230,0,90,49,vehicle::enabled()?"Car ON":"Car OFF",vehicle::enabled());
+  label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
   label(9,79,saved.name[0]?visible(saved.name):"No saved network",ST77XX_WHITE,1);
   vpnRow();
   label(9,145,storage?notice:"Storage unavailable - session only",ST77XX_YELLOW,1);
-  button(0,160,160,40,"AllScan",true);
-  button(160,160,160,40,"Choose Wi-Fi");
-  button(0,200,110,40,"Calibrate");
-  button(110,200,126,40,"Web setup",true);
-  button(236,200,84,40,"Forget");
+  button(0,166,160,74,"AllScan",true);
+  button(160,166,160,74,"Settings");
+}
+void settingsMenu() {
+  autoOpen=false;
+  title(SETTINGS_MENU,"Settings");
+  button(0,42,160,66,"Display",true);
+  button(160,42,160,66,"Wi-Fi",true);
+  button(0,108,160,66,"AllScan",true);
+  button(160,108,160,66,"Tailscale",true);
+  button(0,174,160,66,"Web setup");
+  button(160,174,160,66,"Home");
+}
+void displayMenu() {
+  title(DISPLAY_MENU,"Display");
+  button(0,40,320,50,String("Brightness: ")+brightnessName[brightness],true);
+  button(0,90,320,50,flipped?"Rotate: 180 deg":"Rotate: 0 deg",true);
+  button(0,140,320,50,"Calibrate touch");
+  button(0,190,320,50,"Back");
+}
+void wifiMenu() {
+  title(WIFI_MENU,"Wi-Fi");
+  label(9,42,saved.name[0]?visible(saved.name):"No saved network",mint,1);
+  label(9,60,WiFi.status()==WL_CONNECTED?WiFi.localIP().toString():"Offline",ST77XX_WHITE,1);
+  button(0,78,320,54,"Choose Wi-Fi",true);
+  button(0,132,320,54,saved.name[0]?"Forget network":"No saved network");
+  button(0,186,320,54,"Back");
+}
+void tailMenu() {
+  title(TAIL_MENU,"Tailscale");
+  displayedVpn=vpn::status();
+  label(9,40,displayedVpn,mint,1);
+  label(9,58,vpn::enabled()?site.host:"Direct HTTPS",ST77XX_WHITE,1);
+  button(0,78,320,54,vpn::qrSize()?"Show approval QR":"No pending approval",vpn::qrSize());
+  button(0,132,320,54,"Configure",true);
+  button(0,186,320,54,"Back");
+}
+void confirmSetup() {
+  title(WEB_CONFIRM,"Open web setup?");
+  label(10,62,"Restarts the controller");
+  label(10,90,"and pauses Wi-Fi.");
+  label(10,124,"Keep settings with Cancel.",mint,1);
+  button(0,174,160,66,"Cancel");
+  button(160,174,160,66,"Restart",true);
 }
 void vehicleMenu() {
-  title(VEHICLE,"Vehicle Mode");
-  label(9,38,vehicle::saved()?"Encrypted login saved":"No saved session",mint,1);
-  button(0,52,320,46,vehicle::enabled()?"Vehicle Mode ON":"Vehicle Mode OFF",vehicle::enabled());
-  button(0,98,320,46,"Dashboard");
-  button(0,144,320,46,"Forget AllScan login");
-  button(0,190,104,50,brightnessName[brightness],true);
-  button(104,190,112,50,"Rotate",true);
-  button(216,190,104,50,"Back");
+  title(VEHICLE,"AllScan settings");
+  label(9,35,vehicle::saved()?"Encrypted login saved":"No saved login",mint,1);
+  button(0,48,320,48,vehicle::enabled()?"Vehicle Mode ON":"Vehicle Mode OFF",vehicle::enabled());
+  button(0,96,320,48,switching?"Switch favorites ON":"Switch favorites OFF",switching);
+  button(0,144,320,48,"Forget AllScan login");
+  button(0,192,320,48,"Back");
 }
 void join(bool trial) {
   testing=trial;
@@ -322,7 +359,7 @@ void openDashboard() {
     return home();
   }
   notice="";
-  if (vehicle::enabled()) hub::resumeVehicle();
+  if (vehicle::enabled() && !hub::view().signedIn) hub::resumeVehicle();
   else hub::refresh();
   loading();
 }
@@ -549,31 +586,76 @@ void press(Point p) {
     case TAIL_QR:
       if (x>=232 && y>=177) { qrHidden=true; home(); }
       return;
+    case SETTINGS_MENU:
+      if (y<42) return;
+      if (y<108) return x<160?displayMenu():wifiMenu();
+      if (y<174) return x<160?vehicleMenu():tailMenu();
+      return x<160?confirmSetup():home();
+    case DISPLAY_MENU:
+      if (y<40) return;
+      if (y<90) {
+        uint8_t next=(brightness+1)%3;
+        if (!storage || !prefs.putUChar("brightness",next)) {
+          notice="Brightness not saved";
+          return home();
+        }
+        brightness=next;
+        analogWrite(TFT_BL,levels[brightness]);
+        return displayMenu();
+      }
+      if (y<140) {
+        if (!storage || !prefs.putBool("flip180",!flipped)) {
+          notice="Rotation not saved";
+          return home();
+        }
+        orientDisplay(!flipped);
+        return displayMenu();
+      }
+      if (y<190) { step=0; return target(); }
+      return settingsMenu();
+    case WIFI_MENU:
+      if (y<78) return;
+      if (y<132) { entry=NETWORK; return scan(); }
+      if (y>=186) return settingsMenu();
+      if (!saved.name[0]) return;
+      title(FORGET,"Forget this network?");
+      label(8,85,visible(saved.name),ST77XX_WHITE,1);
+      button(0,180,160,60,"Cancel");
+      button(160,180,160,60,"Forget",true);
+      return;
+    case TAIL_MENU:
+      if (y<78) return;
+      if (y<132) {
+        if (vpn::qrSize()) { qrHidden=false; showTailQR(); }
+        return;
+      }
+      if (y<186) return confirmSetup();
+      return settingsMenu();
+    case WEB_CONFIRM:
+      if (y<174) return;
+      if (x<160) return settingsMenu();
+      if (storage && prefs.putBool("webOnce",true)) ESP.restart();
+      notice="Cannot start web setup";
+      return home();
     case VEHICLE:
-      if (y<52) break;
-      if (y<98) {
+      if (y<48) return;
+      if (y<96) {
         if (!vehicle::enable(!vehicle::enabled())) {
           notice="Vehicle setting not saved";
           return home();
         }
+        hub::clear();
         return vehicleMenu();
       }
-      if (y<144) return openDashboard();
-      if (y>=190) {
-        if (x>=216) return home();
-        if (x>=104) {
-          if (!storage || !prefs.putBool("flip180",!flipped)) {
-            notice="Rotation could not be saved";
-            return home();
-          }
-          orientDisplay(!flipped);
-          return vehicleMenu();
+      if (y<144) {
+        if (!storage || !prefs.putBool("switchFav",!switching)) {
+          notice="Switch setting not saved";
+          return home();
         }
-        brightness=(brightness+1)%3;
-        analogWrite(TFT_BL,levels[brightness]);
-        if (storage) prefs.putUChar("brightness",brightness);
+        switching=!switching;
         return vehicleMenu();
       }
+      if (y>=192) return settingsMenu();
       title(ERASE_LOGIN,"Forget saved login?");
       label(8,60,"Disables Vehicle Mode");
       label(8,92,"Wi-Fi and VPN unchanged",mint);
@@ -605,7 +687,7 @@ void press(Point p) {
         return hubScreen();
       }
       if (y>=196) {
-        if (x<106) { hub::clear(); return home(); }
+        if (x<106) return settingsMenu();
         if (x<214) { viewingLinks=true; linkPage=0; return hubScreen(); }
         if (v.signedIn) return options();
         return signIn();
@@ -701,41 +783,17 @@ void press(Point p) {
       hub::control(-1,hub::Action::DropFavorites,false);
       return loading();
     case HOME:
-      if (vpn::qrSize() && y>=96 && y<140 && x<196) { qrHidden=false; return showTailQR(); }
-      if (x>=230 && y<49) { autoOpen=false; return vehicleMenu(); }
-      if (y>=96 && y<140 && x>=196) {
-        if (storage && prefs.putBool("webOnce",true)) ESP.restart();
-        vpnRow();
-        break;
-      }
-      if (y<160) break;
-      if (y<200 && x<160) return openDashboard();
-      if (y<200) {
-        vpn::tick(false);
-        online=false;
-        WiFi.disconnect(false,false,500);
-        notice="";
-        scan();
-      } else if (x<110) {
-        step=0;
-        target();
-      } else if (x<236) {
-        if (storage && prefs.putBool("webOnce",true)) ESP.restart();
-        notice="Cannot start web setup";
-        return home();
-      } else if (saved.name[0]) {
-        title(FORGET,"Forget this network?");
-        label(8,85,visible(saved.name),ST77XX_WHITE,1);
-        button(0,180,160,60,"Cancel");
-        button(160,180,160,60,"Forget",true);
-      }
-      break;
+      if (vpn::qrSize() && y>=96 && y<140) { qrHidden=false; return showTailQR(); }
+      if (y>=166) return x<160?openDashboard():settingsMenu();
+      return;
     case FORGET:
       if (y<180) break;
-      if (x>=160) {
+      if (x<160) return wifiMenu();
+      {
         if (storage && prefs.isKey("wifi") && !prefs.remove("wifi")) {
           notice="Could not remove profile";
         } else {
+          hub::clear();
           vpn::tick(false);
           WiFi.disconnect(false,true,500);
           online=false;
@@ -750,7 +808,7 @@ void press(Point p) {
       if (y<36) {
         if (x>=240) {
           WiFi.scanDelete();
-          resume();
+          wifiMenu();
         }
       } else if (y>=196) {
         if (x<100 && page>=4) { page-=4; list(); }
@@ -794,6 +852,9 @@ void press(Point p) {
           return loading();
         }
         WiFi.scanDelete();
+        hub::clear();
+        vpn::tick(false);
+        online=false;
         return join(true);
       }
       if (key && typed<maximum()) buffer[typed++]=key;
@@ -882,7 +943,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.14.0");
+  Serial0.println("AllStar-CYD Community 0.15.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -906,7 +967,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.14.0");
+  title(HOME,"AllStar-CYD 0.15.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -971,6 +1032,8 @@ void loop() {
   bool onHub=screen==HUB || screen==OPTIONS || screen==CHOOSE ||
              screen==DROP_GROUP || screen==MANUAL || screen==MANUAL_ACTION || screen==MANUAL_CONFIRM || (screen==KEYS && entry!=NETWORK);
   bool disconnected=WiFi.status()!=WL_CONNECTED;
+  if (!onHub && !polling && !hub::busy() && screen!=LOADING &&
+      hub::view().signedIn && (disconnected || millis()-hubActivity>120000)) hub::clear();
   if (!polling && onHub && (disconnected || millis()-hubActivity>120000) &&
       (disconnected || screen!=HUB || (!vehicle::enabled() && hub::view().signedIn))) {
     wipeLogin();
@@ -992,6 +1055,7 @@ void loop() {
     } else if (screen==HOME && !qrHidden) showTailQR();
     else if (screen==TAIL_QR && vpn::qrRevision()!=qrShown) showTailQR();
     if (screen==HOME && displayedVpn!=vpn::status()) vpnRow();
+    if (screen==TAIL_MENU && displayedVpn!=vpn::status()) tailMenu();
     if (screen==HOME && online && autoOpen && vpn::ready()) openDashboard();
   }
   delay(10);
