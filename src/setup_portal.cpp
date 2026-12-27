@@ -17,6 +17,7 @@ char token[33];
 uint32_t opened, submitted;
 bool hasWifi, switchFav;
 uint8_t light;
+bool rotated;
 void stationEvent(arduino_event_id_t event,arduino_event_info_t info) {
   if (event==ARDUINO_EVENT_WIFI_AP_STACONNECTED) Serial0.println("Setup associated");
   if (event==ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED) Serial0.println("Setup DHCP assigned");
@@ -67,6 +68,8 @@ button{background:#64ebcf;color:#082033;font-weight:bold;border:none;padding:16p
 @remove
 <label><input type="checkbox" name="swap" @swap> Switch favorites on connect</label></fieldset>
 <fieldset><legend>Display</legend>
+<label><input type="checkbox" name="flip180" @flip> Rotate display 180&deg;</label>
+<p>Flip the screen and touch controls to mount the USB-C port on the opposite side.</p>
 <label>Brightness<select name="light"><option value="0" @l0>Day</option><option value="1" @l1>Dim</option><option value="2" @l2>Night</option></select></label></fieldset>
 <button>Save &amp; restart</button><p>Setup Wi-Fi will disconnect. Check the touchscreen for connection status.</p></form></html>)WEB";
 
@@ -126,6 +129,7 @@ void form() {
   html.replace("@required",hasWifi?"":"required");
   html.replace("@hint",hasWifi?"Leave both fields blank to keep your saved Wi-Fi.":"Enter your WPA2 or WPA3 Personal network.");
   html.replace("@car",vehicle::enabled()?"checked":"");
+  html.replace("@flip",rotated?"checked":"");
   html.replace("@swap",switchFav?"checked":"");
   for (int i=0;i<3;++i) html.replace("@l"+String(i),light==i?"selected":"");
   reply(200,html);
@@ -198,6 +202,7 @@ void save() {
   }
   trial.car=trial.replaceLogin || server.hasArg("car");
   trial.switching=server.hasArg("swap");
+  trial.flip180=server.hasArg("flip180");
   trial.brightness=level.toInt();
   bool ok=prefs->putBytes("webTrial",&trial,sizeof trial)==sizeof trial;
   explicit_bzero(&trial,sizeof trial);
@@ -215,11 +220,11 @@ bool take(Preferences &store, Trial &out) {
   bool ok=store.getBytesLength("webTrial")==sizeof out &&
     store.getBytes("webTrial",&out,sizeof out)==sizeof out;
   return store.remove("webTrial") && ok && !out.site.host[95] && validHost(out.site.host) &&
-    !out.site.node[7] && out.keep.valid(hub::parseNumber(out.site.node)) && out.brightness<3 && !out.wifi.name[32] && !out.wifi.password[63] &&
+    !out.site.node[7] && out.keep.valid(hub::parseNumber(out.site.node)) && out.flip180<=1 && out.brightness<3 && !out.wifi.name[32] && !out.wifi.password[63] &&
     (!out.wifi.name[0] || strlen(out.wifi.password)>=8);
 }
-bool start(Preferences &store,Adafruit_ST7789 &lcd,bool saved,bool switching,uint8_t brightness) {
-  prefs=&store; hasWifi=saved; switchFav=switching; light=brightness;
+bool start(Preferences &store,Adafruit_ST7789 &lcd,bool saved,bool switching,uint8_t brightness,bool flipped) {
+  prefs=&store; hasWifi=saved; switchFav=switching; light=brightness; rotated=flipped;
   if (!WiFi.mode(WIFI_AP) || !WiFi.setBandMode(WIFI_BAND_MODE_2G_ONLY)) return false;
   // Compatibility mode for setup only. Normal STA operation retains Wi-Fi 6.
   if (esp_wifi_set_protocol(WIFI_IF_AP,WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N)!=ESP_OK)

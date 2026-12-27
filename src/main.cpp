@@ -17,6 +17,11 @@ Adafruit_ST7789 lcd(&SPI,TFT_CS,TFT_DC,-1);
 constexpr uint16_t bg=0x0864, panel=0x1948, teal=0x03AE, mint=0x67F9;
 Preferences prefs;
 bool storage, autoOpen=false;
+bool flipped=false;
+void orientDisplay(bool flip) {
+  flipped=flip;
+  lcd.setRotation(flipped?3:1);
+}
 uint8_t brightness=0;
 constexpr uint8_t levels[]={255,130,45};
 const char *brightnessName[]={"Day","Dim","Night"};
@@ -128,7 +133,7 @@ void target(bool retry=false) {
   label(56,52,retry?"Retry calibration":"Touch calibration",mint);
   label(52,77,"Tap each crosshair");
   label(124,156,String(step+1)+" / 5");
-  auto p=targets[step];
+  auto p=orientPoint(targets[step],flipped);
   lcd.drawCircle(p.x,p.y,15,mint);
   lcd.drawFastHLine(p.x-18,p.y,37,ST77XX_WHITE);
   lcd.drawFastVLine(p.x,p.y-18,37,ST77XX_WHITE);
@@ -163,7 +168,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.13.0");
+  title(HOME,"AllStar-CYD 0.14.0");
   label(9,32,"Hub "+String(site.node));
   button(230,0,90,49,vehicle::enabled()?"Car ON":"Car OFF",vehicle::enabled());
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -182,8 +187,9 @@ void vehicleMenu() {
   button(0,52,320,46,vehicle::enabled()?"Vehicle Mode ON":"Vehicle Mode OFF",vehicle::enabled());
   button(0,98,320,46,"Dashboard");
   button(0,144,320,46,"Forget AllScan login");
-  button(0,190,160,50,brightnessName[brightness],true);
-  button(160,190,160,50,"Back");
+  button(0,190,104,50,brightnessName[brightness],true);
+  button(104,190,112,50,"Rotate",true);
+  button(216,190,104,50,"Back");
 }
 void join(bool trial) {
   testing=trial;
@@ -206,7 +212,7 @@ void startStation() {
 void resume() {
   if (setupRequested) {
     setupRequested=false;
-    if (portal::start(prefs,lcd,saved.name[0],switching,brightness)) {
+    if (portal::start(prefs,lcd,saved.name[0],switching,brightness,flipped)) {
       screen=WEB_SETUP;
       return button(0,194,320,46,"Cancel");
     }
@@ -523,7 +529,7 @@ void press(Point p) {
     return resume();
   }
   Point xy;
-  if (!cal.map(p,xy) || xy.x<0 || xy.y<0 || xy.x>=320 || xy.y>=240) return;
+  if (!cal.mapDisplay(p,xy,flipped)) return;
   int x=xy.x, y=xy.y;
   switch (screen) {
     case CERT_CONFIRM:
@@ -554,7 +560,15 @@ void press(Point p) {
       }
       if (y<144) return openDashboard();
       if (y>=190) {
-        if (x>=160) return home();
+        if (x>=216) return home();
+        if (x>=104) {
+          if (!storage || !prefs.putBool("flip180",!flipped)) {
+            notice="Rotation could not be saved";
+            return home();
+          }
+          orientDisplay(!flipped);
+          return vehicleMenu();
+        }
         brightness=(brightness+1)%3;
         analogWrite(TFT_BL,levels[brightness]);
         if (storage) prefs.putUChar("brightness",brightness);
@@ -823,10 +837,12 @@ void tick() {
           vpn::configure(trialSettings.site) && (!change || vehicle::replace(login)) &&
           vehicle::enable(trialSettings.car) && prefs.putBool("switchFav",trialSettings.switching) &&
           prefs.putUChar("brightness",trialSettings.brightness) &&
+          prefs.putBool("flip180",trialSettings.flip180) &&
           prefs.putBytes("keepNodes",&trialSettings.keep,sizeof trialSettings.keep)==sizeof trialSettings.keep;
         if (ok) hub::protection=trialSettings.keep;
         else hub::protection={};
         if (ok) {
+          orientDisplay(trialSettings.flip180);
           brightness=trialSettings.brightness;
           analogWrite(TFT_BL,levels[brightness]);
           switching=trialSettings.switching;
@@ -866,7 +882,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.13.0");
+  Serial0.println("AllStar-CYD Community 0.14.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -887,10 +903,10 @@ void setup() {
   SPI.begin(6,2,7,-1);
   lcd.init(240,320);
   lcd.setSPISpeed(20000000);
-  lcd.setRotation(1);
+  orientDisplay(storage && prefs.getBool("flip180",false));
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.13.0");
+  title(HOME,"AllStar-CYD 0.14.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -918,7 +934,7 @@ void loop() {
   Point p;
   if (screen==WEB_SETUP) {
     Point xy;
-    if (!portal::tick() || (tap(p) && cal.map(p,xy) && xy.y>=194)) {
+    if (!portal::tick() || (tap(p) && cal.mapDisplay(p,xy,flipped) && xy.y>=194)) {
       portal::stop();
       startStation();
       resume();

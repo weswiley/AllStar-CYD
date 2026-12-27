@@ -68,6 +68,22 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.14.0 beta
+
+To mount the USB-C port on the opposite side, tap **Settings** on the
+dashboard, then **Car ON** or **Car OFF** in the upper right. Tap **Rotate**
+on the bottom row. The screen flips immediately and remembers the position
+after power loss. Tap **Rotate** again to switch back. Vehicle Mode can
+remain off.
+
+Alternatively, use **Web setup → Display → Rotate display 180°** and save.
+Existing installations keep their original orientation by default.
+
+Both positions use the full 320 × 240 landscape layout. The ST7789 uses
+rotation 1 or 3. XPT2046 calibration stays in the original coordinates.
+Flipped touch points and calibration targets map to (319 − x, 239 − y),
+so switching orientations does not require recalibration.
+
 ## Version 0.13.0 beta
 
 In **Web setup → Which nodes should stay connected?**, enter up to 32

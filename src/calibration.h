@@ -4,6 +4,13 @@
 struct Point { int x, y; };
 constexpr Point targets[] = {{20,20},{299,20},{299,219},{20,219},{160,120}};
 
+// Calibration stays in the original landscape coordinate system.
+constexpr Point orientPoint(Point p,bool flipped) {
+  return flipped ? Point{319-p.x,239-p.y} : p;
+}
+static_assert(orientPoint({0,0},true).x==319 && orientPoint({0,0},true).y==239);
+static_assert(orientPoint({319,239},true).x==0 && orientPoint({319,239},true).y==0);
+
 // Invert the two averaged raw edge vectors. Handles swapped and reversed axes.
 struct Calibration {
   Point samples[5];
@@ -17,6 +24,12 @@ struct Calibration {
     float y=raw.y-(a.y+b.y+c.y+d.y)/4.f;
     out={int(0.5f+(159.5f+279*(x*vy-y*vx)/det)),
          int(0.5f+(119.5f+199*(y*ux-x*uy)/det))};
+    return true;
+  }
+
+  constexpr bool mapDisplay(Point raw,Point &out,bool flipped) const {
+    if (!map(raw,out) || out.x<0 || out.x>=320 || out.y<0 || out.y>=240) return false;
+    out=orientPoint(out,flipped);
     return true;
   }
 
@@ -43,6 +56,13 @@ constexpr bool checkCalibration() {
       c.samples[i]=(mode&4)?Point{y,x}:Point{x,y};
     }
     if (!c.valid()) return false;
+    for (int i=0;i<5;++i) for (int flip=0;flip<2;++flip) {
+      Point xy{};
+      auto t=orientPoint(targets[i],flip);
+      if (!c.mapDisplay(c.samples[i],xy,flip) || xy.x!=t.x || xy.y!=t.y) return false;
+      auto original=orientPoint(t,flip);
+      if (original.x!=targets[i].x || original.y!=targets[i].y) return false;
+    }
     c.samples[4]=c.samples[0];
     if (c.valid()) return false;
     c.samples[1]=c.samples[0];
