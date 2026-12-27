@@ -131,7 +131,7 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   trust::configure(c);
   if (site.tlsName[0]) c.common_name=site.tlsName;
   c.addr_type=HTTP_ADDR_TYPE_INET;
-  c.timeout_ms=login?15000:9000;
+  c.timeout_ms=login?15000:syncRequested?9000:3000;
   if (login) c.buffer_size=4096; // Keep the login cookie headers together.
   c.disable_auto_redirect=true;
   c.event_handler=header;
@@ -336,7 +336,7 @@ const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confir
   unsigned events=0;
   uint32_t first=0;
   auto fail=[](const char *reason){ snapshot.count=-1; return reason; };
-  while (events ? millis()-first<2000 : millis()-since<12000) {
+  while (events ? millis()-first<2000 : millis()-since<(syncRequested?12000u:3000u)) {
     int n=esp_http_client_read(h,chunk,sizeof chunk);
     if (n==-ESP_ERR_HTTP_EAGAIN) continue;
     if (n<0) return fail("Status network error");
@@ -551,16 +551,18 @@ const char *fetch(bool statusOnly=false,Confirmation watch={}) {
     // keeping the overall event deadline when the next packet is late.
     esp_http_client_set_timeout_ms(r.client,250);
     const char *result=readEvents(r.client,line,capacity,watch);
-    r.reset();
     free(line);
+    // reset() wipes issued. Accept renewal only from a verified hub response.
+    if (snapshot.count>=0 && !rejected && session.valid() && vehicle::enabled() &&
+        r.issued.valid() && !r.issued.expired() &&
+        atoll(r.issued.expiry)>atoll(session.expiry)) {
+      session=r.issued;
+      savePending=true;
+    }
+    r.reset();
     if (snapshot.count<0) return result;
     if (rejected) return "Sign in again / check permissions";
     if (session.valid() && vehicle::enabled()) {
-      if (r.issued.valid() && !r.issued.expired() &&
-          atoll(r.issued.expiry)>atoll(session.expiry)) {
-        session=r.issued;
-        savePending=true;
-      }
       if (savePending) {
         savePending=false;
         if (!vehicle::save(session)) return "Login not saved";
@@ -655,6 +657,15 @@ const char *execute() {
   }
   return "Link unconfirmed - check Links";
 }
+constexpr bool reconnecting(bool valid,bool rejectedLogin,bool needsAccess,int count) {
+  return valid && !rejectedLogin && (needsAccess || count<0);
+}
+static_assert(reconnecting(true,false,false,-1));
+static_assert(reconnecting(true,false,true,-1));
+static_assert(!reconnecting(true,false,false,0));
+static_assert(!reconnecting(false,false,false,-1));
+static_assert(!reconnecting(true,true,true,-1));
+
 void worker(void *) {
   uint32_t start=millis();
   snapshot.status=execute();
@@ -666,8 +677,14 @@ void worker(void *) {
     if (snapshot.count<0) snapshot.favorites=published.favorites;
   }
   explicit_bzero(form,sizeof form);
-  snapshot.signedIn=session.valid() && !checkAccess && !session.expired() && snapshot.count>=0;
-  if (published.signedIn!=snapshot.signedIn || syncRequested) Serial0.println(snapshot.signedIn?"Hub Dashboard signed in":"Hub Dashboard not signed in");
+  bool usable=session.valid() && !session.expired() && !rejected;
+  snapshot.signedIn=usable && !checkAccess && snapshot.count>=0;
+  snapshot.reconnecting=reconnecting(usable,rejected,checkAccess,snapshot.count);
+  if (snapshot.reconnecting) {
+    snapshot.favorites=published.favorites;
+    Serial0.printf("Hub reconnecting - %s\n",snapshot.status);
+  } else if (published.signedIn!=snapshot.signedIn || published.reconnecting || syncRequested)
+    Serial0.println(snapshot.signedIn?"Hub Dashboard signed in":"Hub Dashboard not signed in");
   published=snapshot;
   running.store(false);
   vTaskDelete(nullptr);

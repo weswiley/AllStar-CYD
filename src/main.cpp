@@ -168,7 +168,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.19.0");
+  title(HOME,"AllStar-CYD 0.19.1");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -446,11 +446,16 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
   lastPoll=millis();
   if (!automatic) hubActivity=lastPoll;
   if (viewingLinks) { screen=HUB; return linkedNodes(v,automatic); }
-  bool same=automatic && previous.status==v.status && previous.count==v.count &&
-    previous.signedIn==v.signedIn && previous.active==v.active &&
-    previous.spokes==v.spokes && previous.rx==v.rx && previous.tx==v.tx &&
+  // Automatic updates stay on the same page. Only repaint changed regions.
+  bool keepGrid=automatic && previous.active==v.active &&
+    (previous.count>=0)==(v.count>=0) &&
     !memcmp(previous.modes,v.modes,sizeof v.modes) &&
     !memcmp(&previous.favorites,&v.favorites,sizeof v.favorites);
+  bool keepButtons=automatic && previous.count==v.count &&
+    previous.signedIn==v.signedIn && previous.reconnecting==v.reconnecting &&
+    previous.favorites.size==v.favorites.size;
+  bool same=keepGrid && keepButtons && previous.status==v.status &&
+    previous.spokes==v.spokes && previous.rx==v.rx && previous.tx==v.tx;
   previous=v;
   if (same) return;
   screen=HUB;
@@ -459,7 +464,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
   bool valid=v.count>=0;
   const char *state=!valid?"OFFLINE":v.rx&&v.tx?"RX/TX":v.tx?"TX":v.rx?"RX":v.active?"LINKED":"IDLE";
   centered(95,4,113,state,v.tx?ST77XX_RED:v.rx?ST77XX_YELLOW:mint,2);
-  label(222,8,v.signedIn?"SIGNED IN":"GUEST",ST77XX_WHITE,1);
+  label(222,8,v.reconnecting?"RETRYING":v.signedIn?"SIGNED IN":"GUEST",ST77XX_WHITE,1);
   String spokes="Protected links: ";
   spokes+=valid?String(__builtin_popcount(v.spokes)):String("?");
   label(6,26,spokes,mint,1);
@@ -467,7 +472,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
   label(6,39,message?message:(v.status?v.status:"No data"),ST77XX_YELLOW,1);
   int pages=max(1,(v.favorites.size+3)/4);
   if (favPage>=pages) favPage=0;
-  for (int i=0;i<4;++i) {
+  if (!keepGrid) for (int i=0;i<4;++i) {
     int j=favPage*4+i, x=(i%2)*160, y=52+i/2*52;
     lcd.fillRect(x,y,160,52,bg);
     if (j>=v.favorites.size) continue;
@@ -484,6 +489,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
     if (hasCall) tileLine(x,y+27,call,yellow?bg:locked?ST77XX_YELLOW:mint);
   }
   if (valid && !v.favorites.size) centered(0,86,320,"No favorites",mint,2);
+  if (keepButtons) return;
   // Clear gaps and rounded corners left by the previous screen.
   lcd.fillRect(0,156,320,84,bg);
   if (message) return;
@@ -493,7 +499,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
   button(256,156,64,40,">",favPage+1<pages);
   button(0,196,106,44,"Settings");
   button(106,196,108,44,valid?"Links "+String(v.count):String("Links ?"),true);
-  button(214,196,106,44,v.signedIn?"Options":"Sign in",true);
+  button(214,196,106,44,v.reconnecting?"Retry":v.signedIn?"Options":"Sign in",true);
 }
 void options() {
   title(OPTIONS,"Favorite settings");
@@ -696,6 +702,7 @@ void press(Point p) {
       if (y>=196) {
         if (x<106) return settingsMenu();
         if (x<214) { viewingLinks=true; linkPage=0; return hubScreen(); }
+        if (v.reconnecting) { hub::refresh(); return loading(); }
         if (v.signedIn) return options();
         return signIn();
       }
@@ -954,7 +961,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.19.0");
+  Serial0.println("AllStar-CYD Community 0.19.1");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -978,7 +985,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.19.0");
+  title(HOME,"AllStar-CYD 0.19.1");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -1034,7 +1041,7 @@ void loop() {
     notice="";
     home();
   }
-  if (screen==HUB && !polling && millis()-lastPoll>=(hub::view().count<0?20000u:5000u) &&
+  if (screen==HUB && !polling && millis()-lastPoll>=(hub::view().reconnecting?3000u:hub::view().count<0?20000u:5000u) &&
       (vehicle::enabled() || millis()-hubActivity<120000 || !hub::view().signedIn) && WiFi.status()==WL_CONNECTED) {
     polling=true;
     lcd.fillCircle(309,10,4,mint);
@@ -1069,5 +1076,5 @@ void loop() {
     if (screen==TAIL_MENU && displayedVpn!=vpn::status()) tailMenu();
     if (screen==HOME && online && autoOpen && vpn::ready()) openDashboard();
   }
-  delay(10);
+  delay(screen==HUB?5:10);
 }

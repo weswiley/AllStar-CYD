@@ -68,6 +68,16 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.19.1 beta
+
+A failed status or permission refresh with a valid session shows RETRYING.
+Controls stay disabled until a successful check. The dashboard retries after
+three seconds and also offers Retry. Rejected or expired sessions still
+follow the login flow. The controller checks renewed cookies before closing
+the stream. Background requests use shorter socket and first-event timeouts.
+On the 320 x 240 display, automatic updates skip unchanged tiles and buttons.
+Dashboard touch sampling uses a 5 ms loop delay with four samples per tap.
+
 ## Version 0.19.0 beta
 
 The dashboard clears both bottom rows before drawing controls so text from

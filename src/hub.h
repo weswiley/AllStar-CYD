@@ -92,7 +92,7 @@ struct Snapshot {
   const char *status;
   const Link *links;
   int count;
-  bool signedIn, rx, tx;
+  bool signedIn, rx, tx, reconnecting;
   unsigned spokes;
   unsigned active;
   char modes[capacity];
