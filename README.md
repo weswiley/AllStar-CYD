@@ -68,6 +68,15 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.16.1 beta
+
+Open **Settings → AllScan** to distinguish a saved web login from a
+session alone. If the server rejects a restored session, Vehicle Mode
+can try the saved web login once and recheck permissions. This retry
+does not replay node commands. A session alone cannot renew a rejected
+login. In that case, enter both AllScan fields in **Web setup** once.
+Serial diagnostics report the dashboard sign-in state without credentials.
+
 ## Version 0.16.0 beta
 
 With **Use Tailscale** enabled, AllScan stays on the tunnel. After the

@@ -168,7 +168,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.16.0");
+  title(HOME,"AllStar-CYD 0.16.1");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -222,7 +222,7 @@ void confirmSetup() {
 }
 void vehicleMenu() {
   title(VEHICLE,"AllScan settings");
-  label(9,35,vehicle::saved()?"Encrypted login saved":"No saved login",mint,1);
+  label(9,35,vehicle::hasLogin()?"Web login saved":vehicle::saved()?"Session only - no saved password":"No saved login",mint,1);
   button(0,48,320,48,vehicle::enabled()?"Vehicle Mode ON":"Vehicle Mode OFF",vehicle::enabled());
   button(0,96,320,48,switching?"Switch favorites ON":"Switch favorites OFF",switching);
   button(0,144,320,48,"Forget AllScan login");
@@ -943,7 +943,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.16.0");
+  Serial0.println("AllStar-CYD Community 0.16.1");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -967,7 +967,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   lcd.invertDisplay(false);
   lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.16.0");
+  title(HOME,"AllStar-CYD 0.16.1");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {

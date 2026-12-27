@@ -274,6 +274,7 @@ bool parseChannels(cJSON *items,Catalog &out) {
 int permission(const char *&reason) {
   Request r;
   int code=openRequest(r,false,nullptr,true);
+  if (code==401 || code==403) { reason="Permission denied"; return -2; }
   if (code!=200) {reason=r.failure;return -1;}
   constexpr int limit=65536;
   char *page=static_cast<char*>(ps_malloc(limit+1));
@@ -315,7 +316,31 @@ void prepareLogin(const char *name,const char *pass) {
   p=encode(p+6,pass);
   strcpy(p,vehicle::enabled()?"&Submit=Log+In&remember=1":"&Submit=Log+In");
 }
-bool loginBlocked=false;
+bool loginBlocked=false, restoredSession=false;
+constexpr bool retrySaved(bool restored,bool enabled,bool stored,bool blocked,Action action) {
+  return restored && enabled && stored && !blocked && action==Action::None;
+}
+static_assert(retrySaved(true,true,true,false,Action::None));
+static_assert(!retrySaved(false,true,true,false,Action::None));
+static_assert(!retrySaved(true,true,true,true,Action::None));
+static_assert(!retrySaved(true,true,false,false,Action::None));
+static_assert(!retrySaved(true,false,true,false,Action::None));
+static_assert(!retrySaved(true,true,true,false,Action::DropFavorites));
+
+bool rejectSession() {
+  bool retry=retrySaved(restoredSession,vehicle::enabled(),vehicle::hasLogin(),loginBlocked,pending.action);
+  restoredSession=false;
+  session.wipe();
+  rejected=true;
+  savePending=false;
+  if (!retry) return false;
+  vehicle::Login login{};
+  if (!vehicle::readLogin(login)) return false;
+  Serial0.println("Hub Auth saved session rejected - one login attempt");
+  prepareLogin(login.user,login.pass);
+  checkAccess=true;
+  return true;
+}
 const char *fetch() {
   snapshot={};
   snapshot.count=-1;
@@ -330,7 +355,9 @@ const char *fetch() {
   if (!vpn::ready()) return "Waiting for VPN";
   if (restorePending && !form[0]) {
     restorePending=false;
-    if (!vehicle::load(session) || session.expired()) {
+    restoredSession=vehicle::load(session) && !session.expired();
+    Serial0.printf("Hub Auth restore session=%d credentials=%d\n",restoredSession,vehicle::hasLogin());
+    if (!restoredSession) {
       session.wipe();
       if (vehicle::hasLogin()) {
         if (loginBlocked) return "Check login in Web setup";
@@ -341,71 +368,75 @@ const char *fetch() {
     }
     checkAccess=true;
   }
-  if (form[0]) {
-    Request login;
-    int code=openRequest(login,true);
-    explicit_bzero(form,sizeof form);
-    if ((code!=302 && code!=303) || !login.issued.valid()) {
-      session.wipe();
-      if (code<0) return login.failure?login.failure:"Login network error";
-      if (vehicle::hasLogin()) {
-        loginBlocked=true;
-        return "Login failed - check Web setup";
+  // Retry only a cached session, never a submitted login or a node command.
+  for (;;) {
+    if (form[0]) {
+      Request login;
+      int code=openRequest(login,true);
+      explicit_bzero(form,sizeof form);
+      if ((code!=302 && code!=303) || !login.issued.valid()) {
+        session.wipe();
+        if (code<0) return login.failure?login.failure:"Login network error";
+        if (vehicle::hasLogin()) {
+          loginBlocked=true;
+          return "Login failed - check Web setup";
+        }
+        return (code==302 || code==303)?"Login cookies missing":"Login rejected";
       }
-      return (code==302 || code==303)?"Login cookies missing":"Login rejected";
-    }
-    loginBlocked=false;
-    session=login.issued;
-    rejected=false;
-    checkAccess=true;
-    savePending=true;
-  }
-  if (session.valid() && session.expired()) { session.wipe(); rejected=true; }
-  if (syncRequested || checkAccess || !checkedAt || millis()-checkedAt>60000 ||
-      pending.action!=Action::None) {
-    auto before=atoll(session.expiry);
-    const char *reason=nullptr;
-    int access=permission(reason);
-    if (access<0) {
+      loginBlocked=false;
+      session=login.issued;
+      rejected=false;
       checkAccess=true;
-      return reason?reason:"Favorites sync failed - Refresh";
-    }
-    checkedAt=millis();
-    checkAccess=false;
-    if (session.valid() && !access) { session.wipe(); savePending=false; rejected=true; }
-    if (session.valid()) savePending|=before!=atoll(session.expiry);
-  }
-  snapshot.favorites=catalog;
-  Request r;
-  int code=openRequest(r,false);
-  if (code<0) return r.failure?r.failure:"Status network error";
-  if (code!=200 || !r.stream) {
-    if (code==401 || code==403 || (code>=300 && code<400)) {
-      session.wipe();
-      savePending=false;
-    }
-    return "Check AllScan access";
-  }
-  constexpr size_t capacity=32768;
-  char *line=static_cast<char*>(ps_malloc(capacity));
-  if (!line) return "PSRAM unavailable";
-  const char *result=readEvents(r.client,line,capacity);
-  free(line);
-  if (snapshot.count<0) return result;
-  if (rejected) return "Sign in again / check permissions";
-  if (session.valid() && vehicle::enabled()) {
-    if (r.issued.valid() && !r.issued.expired() &&
-        atoll(r.issued.expiry)>atoll(session.expiry)) {
-      session=r.issued;
       savePending=true;
     }
-    if (savePending) {
-      savePending=false;
-      if (!vehicle::save(session)) return "Login not saved";
-      return "Encrypted login saved";
+    if (session.valid() && session.expired() && rejectSession()) continue;
+    if (syncRequested || checkAccess || !checkedAt || millis()-checkedAt>60000 ||
+        pending.action!=Action::None) {
+      auto before=atoll(session.expiry);
+      const char *reason=nullptr;
+      int access=permission(reason);
+      if (access==-2 && session.valid() && rejectSession()) continue;
+      if (access<0) {
+        checkAccess=true;
+        return reason?reason:"Favorites sync failed - Refresh";
+      }
+      checkedAt=millis();
+      checkAccess=false;
+      if (session.valid() && !access && rejectSession()) continue;
+      Serial0.println(access && session.valid()?"Hub Auth permission granted":"Hub Auth guest");
+      if (session.valid()) savePending|=before!=atoll(session.expiry);
     }
+    snapshot.favorites=catalog;
+    Request r;
+    int code=openRequest(r,false);
+    if (code<0) return r.failure?r.failure:"Status network error";
+    if (code!=200 || !r.stream) {
+      if (code==401 || code==403 || (code>=300 && code<400)) {
+        if (session.valid() && rejectSession()) continue;
+      }
+      return "Check AllScan access";
+    }
+    constexpr size_t capacity=32768;
+    char *line=static_cast<char*>(ps_malloc(capacity));
+    if (!line) return "PSRAM unavailable";
+    const char *result=readEvents(r.client,line,capacity);
+    free(line);
+    if (snapshot.count<0) return result;
+    if (rejected) return "Sign in again / check permissions";
+    if (session.valid() && vehicle::enabled()) {
+      if (r.issued.valid() && !r.issued.expired() &&
+          atoll(r.issued.expiry)>atoll(session.expiry)) {
+        session=r.issued;
+        savePending=true;
+      }
+      if (savePending) {
+        savePending=false;
+        if (!vehicle::save(session)) return "Login not saved";
+        return "Encrypted login saved";
+      }
+    }
+    return result;
   }
-  return result;
 }
 // This is the only command transport. Never accept arbitrary node IDs or
 // enable the server's disconnect-all options, even when replacing a favorite.
@@ -482,6 +513,7 @@ void worker(void *) {
   snapshot.status=execute();
   explicit_bzero(form,sizeof form);
   snapshot.signedIn=session.valid() && !checkAccess && !session.expired() && snapshot.count>=0;
+  if (published.signedIn!=snapshot.signedIn || syncRequested) Serial0.println(snapshot.signedIn?"Hub Dashboard signed in":"Hub Dashboard not signed in");
   published=snapshot;
   running.store(false);
   vTaskDelete(nullptr);
@@ -518,7 +550,7 @@ void clear() {
   session.wipe();
   explicit_bzero(form,sizeof form);
   published={};
-  restorePending=checkAccess=rejected=savePending=false;
+  restoredSession=restorePending=checkAccess=rejected=savePending=false;
 }
 void login(const char *name,const char *pass) {
   if (busy() || strlen(name)>32 || strlen(pass)>63) return;
