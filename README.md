@@ -68,6 +68,15 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.19.0 beta
+
+After a command, the controller follows the same AllScan status stream for
+up to two seconds after the first pending update. A confirmed change ends
+the wait immediately. If still pending, it makes one final read-only status
+request. Each update replaces the link list and checks protected nodes.
+Serial **Hub stream** lines report event timing from the start of the read.
+The first-event behavior below describes the previous release.
+
 ## Version 0.18.0 beta
 
 The controller can reuse a fully read HTTPS response's connection for a

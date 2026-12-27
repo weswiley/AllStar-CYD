@@ -242,6 +242,12 @@ Link *linkBuffer(int size) {
   return banks[b];
 }
 const char *parseNodes(const char *line) {
+  // Events are complete replacements, including an empty link list.
+  snapshot.links=nullptr;
+  snapshot.count=-1;
+  snapshot.active=snapshot.spokes=0;
+  snapshot.rx=snapshot.tx=manualLinked=false;
+  memset(snapshot.modes,0,sizeof snapshot.modes);
   cJSON *root=cJSON_ParseWithOpts(line,nullptr,true);
   if (!root) return "Invalid status data";
   auto node=cJSON_GetObjectItemCaseSensitive(root,id);
@@ -295,34 +301,76 @@ const char *parseNodes(const char *line) {
   return ok?"Node verified":"Wrong node or format";
 }
 
-// AllScan emits one JSON data line per event. Stop after the first nodes
-// event so the persistent SSE socket cannot hold a task open indefinitely.
-const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit) {
+enum class Watch { Once, Manual, Remove, Target };
+struct Confirmation {
+  Watch kind=Watch::Once;
+  unsigned bit=0;
+};
+
+constexpr bool pendingLink(bool present,char mode) {
+  return !present || mode=='C';
+}
+static_assert(pendingLink(false,0) && pendingLink(true,'C') &&
+              !pendingLink(true,'R') && !pendingLink(true,'T'));
+
+bool keepReading(Confirmation watch) {
+  if (watch.kind==Watch::Once || snapshot.count<0 ||
+      !retained(requiredSpokes,snapshot.spokes)) return false;
+  requiredSpokes|=snapshot.spokes;
+  if (watch.kind==Watch::Manual)
+    return manualLinked!=(pending.action==Action::Connect);
+  if (watch.kind==Watch::Remove)
+    return catalog.sameNodes(published.favorites) &&
+           (snapshot.active&~watch.bit)==expected && (snapshot.active&watch.bit);
+  for (int i=0;i<catalog.size;++i)
+    if (catalog.rows[i].node==pending.target)
+      return pendingLink(snapshot.active&(1u<<i),snapshot.modes[i]);
+  return false;
+}
+
+const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confirmation watch) {
   char chunk[256];
   size_t used=0;
   bool nodes=false;
   uint32_t since=millis();
-  while (millis()-since<12000) {
+  unsigned events=0;
+  uint32_t first=0;
+  auto fail=[](const char *reason){ snapshot.count=-1; return reason; };
+  while (events ? millis()-first<2000 : millis()-since<12000) {
     int n=esp_http_client_read(h,chunk,sizeof chunk);
     if (n==-ESP_ERR_HTTP_EAGAIN) continue;
-    if (n<=0) break;
+    if (n<0) return fail("Status network error");
+    if (!n) break;
     for (int i=0;i<n;++i) {
       char ch=chunk[i];
       if (ch=='\r') continue;
       if (ch!='\n') {
-        if (!ch || used+1>=limit) return "Status too large";
+        if (!ch || used+1>=limit) return fail("Status too large");
         line[used++]=ch;
         continue;
       }
       line[used]=0;
       used=0;
-      if (!strcmp(line,"event: errMsg")) return "AllScan read denied";
+      if (!strcmp(line,"event: errMsg")) return fail("AllScan read denied");
       if (!strncmp(line,"event:",6)) nodes=!strcmp(line,"event: nodes");
-      else if (nodes && !strncmp(line,"data:",5)) return parseNodes(line+5);
+      else if (nodes && !strncmp(line,"data:",5)) {
+        nodes=false;
+        const char *result=parseNodes(line+5);
+        if (snapshot.count<0) return result;
+        if (!events++) first=millis();
+        bool wait=keepReading(watch);
+        if (watch.kind!=Watch::Once)
+          Serial0.printf("Hub stream event %u at %lu ms %s\n",events,
+                         (unsigned long)(millis()-since),wait?"pending":"stop");
+        if (!wait) return result;
+        // Continue in this chunk so adjacent nodes events are never lost.
+      }
       else if (!*line) nodes=false;
     }
   }
-  return "Status timed out";
+  if (!events) return fail("Status timed out");
+  Serial0.println("Hub stream pending - final status GET");
+  return "Awaiting link";
 }
 
 // Public status is readable without signing in. Verify control permission
@@ -420,7 +468,7 @@ bool rejectSession() {
   checkAccess=true;
   return true;
 }
-const char *fetch(bool statusOnly=false) {
+const char *fetch(bool statusOnly=false,Confirmation watch={}) {
   snapshot={};
   snapshot.count=-1;
   manualLinked=false;
@@ -502,7 +550,7 @@ const char *fetch(bool statusOnly=false) {
     // A live event stream never ends. Bound waits for a partial block,
     // keeping the overall event deadline when the next packet is late.
     esp_http_client_set_timeout_ms(r.client,250);
-    const char *result=readEvents(r.client,line,capacity);
+    const char *result=readEvents(r.client,line,capacity,watch);
     r.reset();
     free(line);
     if (snapshot.count<0) return result;
@@ -563,9 +611,8 @@ const char *execute() {
     bool connect=pending.action==Action::Connect;
     if (connect==manualLinked) return connect?"Already linked":"Node not linked";
     if (!sendOne(pending.target,pending.action)) return "Manual request unconfirmed";
-    for (int pass=0;pass<3;++pass) {
-      if (pass) delay(250*pass);
-      status=fetch(true);
+    for (int pass=0;pass<2;++pass) {
+      status=fetch(true,pass?Confirmation{}:Confirmation{Watch::Manual});
       if (snapshot.count<0) return status;
       if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
       if (manualLinked==connect) break;
@@ -582,9 +629,8 @@ const char *execute() {
     // Only retry the status read if the removed favorite is still present.
     // A further command requires a fresh catalog and permission check.
     bool more=pending.target || (expected & pending.dropMask);
-    for (int pass=0;pass<3;++pass) {
-      if (pass) delay(250*pass);
-      status=fetch(!more || pass>0);
+    for (int pass=0;pass<2;++pass) {
+      status=fetch(!more || pass>0,pass?Confirmation{}:Confirmation{Watch::Remove,bit});
       if (snapshot.count<0) return status;
       if (!catalog.sameNodes(published.favorites)) return "Favorites changed - stopped";
       if ((snapshot.active&~bit)!=expected || !retained(requiredSpokes,snapshot.spokes))
@@ -597,9 +643,8 @@ const char *execute() {
   }
   if (!pending.target) return pending.action==Action::Drop?"Favorite disconnected":"Favorites disconnected";
   if (!sendOne(pending.target,pending.action)) return "Request unconfirmed";
-  for (int pass=0;pass<3;++pass) {
-    if (pass) delay(250*pass);
-    status=fetch(true);
+  for (int pass=0;pass<2;++pass) {
+    status=fetch(true,pass?Confirmation{}:Confirmation{Watch::Target});
     if (snapshot.count<0) return status;
     if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
     for (int i=0;i<catalog.size;++i) if (catalog.rows[i].node==pending.target &&
