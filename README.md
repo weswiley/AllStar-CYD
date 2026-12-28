@@ -4,6 +4,10 @@ Native AllScan touchscreen controller for the RockBase NM-CYD-C5.
 This beta targets the ESP32-C5HR8 with 16 MB flash, 8 MB PSRAM,
 320 × 240 ST7789 and XPT2046. Other CYD boards may have different pinouts.
 
+[Shop for the RockBase NM-CYD-C5 (ESP32-C5) on Amazon](https://link.amazon/B00VOQy3Z) · **Affiliate link**
+
+As an Amazon Associate I earn from qualifying purchases.
+
 **[Open the USB web installer](https://weswiley.github.io/AllStar-CYD/)** · **[Update over Wi-Fi](#update-from-the-touchscreen)** · [Latest release](https://github.com/weswiley/AllStar-CYD/releases/latest)
 
 Already running **v0.21.0 or later**? Get over-the-air (OTA) updates directly
