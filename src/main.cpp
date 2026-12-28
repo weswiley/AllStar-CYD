@@ -13,14 +13,18 @@
 #include "esp_rom_crc.h"
 
 constexpr int TOUCH_CS=1, SD_CS=10, TFT_CS=23, TFT_DC=24, TFT_BL=25;
-Adafruit_ST7789 lcd(&SPI,TFT_CS,TFT_DC,-1);
+#include "frame.h"
+Adafruit_ST7789 display(&SPI,TFT_CS,TFT_DC,-1);
+Frame frame;
+Adafruit_GFX *surface=&display;
+Adafruit_GFX &graphics() { return *surface; }
 constexpr uint16_t bg=0x0864, panel=0x1948, teal=0x03AE, mint=0x67F9;
 Preferences prefs;
 bool storage, autoOpen=false;
 bool flipped=false;
 void orientDisplay(bool flip) {
   flipped=flip;
-  lcd.setRotation(flipped?3:1);
+  display.setRotation(flipped?3:1);
 }
 uint8_t brightness=0;
 constexpr uint8_t levels[]={255,130,45};
@@ -66,13 +70,13 @@ constexpr bool checkKeyboard() {
 static_assert(checkKeyboard(),"Missing keyboard character");
 
 void label(int x,int y,const String &s,uint16_t color=ST77XX_WHITE,int size=2) {
-  lcd.setTextColor(color);
-  lcd.setTextSize(size);
-  lcd.setCursor(x,y);
-  lcd.print(s);
+  graphics().setTextColor(color);
+  graphics().setTextSize(size);
+  graphics().setCursor(x,y);
+  graphics().print(s);
 }
 void button(int x,int y,int w,int h,const String &s,bool accent=false) {
-  lcd.fillRoundRect(x+2,y+2,w-4,h-4,5,accent?teal:panel);
+  graphics().fillRoundRect(x+2,y+2,w-4,h-4,5,accent?teal:panel);
   int scale=int(s.length()*12)<=w-6?2:1;
   label(x+(w-int(s.length())*6*scale)/2,y+(h-8*scale)/2,s,ST77XX_WHITE,scale);
 }
@@ -83,7 +87,7 @@ String visible(String s) {
 }
 void title(Screen next,const char *text) {
   screen=next;
-  lcd.fillScreen(bg);
+  graphics().fillScreen(bg);
   label(8,10,text,mint);
 }
 int adc(uint8_t cmd) {
@@ -134,14 +138,14 @@ void target(bool retry=false) {
   label(52,77,"Tap each crosshair");
   label(124,156,String(step+1)+" / 5");
   auto p=orientPoint(targets[step],flipped);
-  lcd.drawCircle(p.x,p.y,15,mint);
-  lcd.drawFastHLine(p.x-18,p.y,37,ST77XX_WHITE);
-  lcd.drawFastVLine(p.x,p.y-18,37,ST77XX_WHITE);
+  graphics().drawCircle(p.x,p.y,15,mint);
+  graphics().drawFastHLine(p.x-18,p.y,37,ST77XX_WHITE);
+  graphics().drawFastVLine(p.x,p.y-18,37,ST77XX_WHITE);
 }
 const char *displayedVpn=nullptr;
 void vpnRow() {
   displayedVpn=vpn::status();
-  lcd.fillRect(0,96,320,44,bg);
+  graphics().fillRect(0,96,320,44,bg);
   label(8,102,"Tailscale",mint);
   label(8,125,displayedVpn,ST77XX_WHITE,1);
   if (vpn::qrSize()) button(196,96,124,44,"Show QR",true);
@@ -152,12 +156,12 @@ void showTailQR() {
   screen=TAIL_QR;
   int n=vpn::qrSize(), scale=228/(n+8);
   int offset=(228-scale*n)/2;
-  lcd.fillScreen(bg);
-  lcd.fillRect(0,6,228,228,ST77XX_WHITE);
+  graphics().fillScreen(bg);
+  graphics().fillRect(0,6,228,228,ST77XX_WHITE);
   qrShown=vpn::qrRevision();
   for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
     bool dark=vpn::qrDark(x,y);
-    if(dark) lcd.fillRect(offset+x*scale,6+offset+y*scale,scale,scale,ST77XX_BLACK);
+    if(dark) graphics().fillRect(offset+x*scale,6+offset+y*scale,scale,scale,ST77XX_BLACK);
   }
   label(234,42,"Scan",mint);
   label(234,66,"to join",mint);
@@ -168,7 +172,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.19.1");
+  title(HOME,"AllStar-CYD 0.20.0");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -245,11 +249,13 @@ void startStation() {
   if (!WiFi.mode(WIFI_STA) || !WiFi.setBandMode(WIFI_BAND_MODE_AUTO))
     notice="Radio initialization failed";
   WiFi.setAutoReconnect(false);
+  // USB-powered controller: avoid waiting for modem wakeups on short polls.
+  Serial0.println(WiFi.setSleep(false)?"Wi-Fi power save off":"Wi-Fi sleep unchanged");
 }
 void resume() {
   if (setupRequested) {
     setupRequested=false;
-    if (portal::start(prefs,lcd,saved.name[0],switching,brightness,flipped)) {
+    if (portal::start(prefs,graphics(),saved.name[0],switching,brightness,flipped)) {
       screen=WEB_SETUP;
       return button(0,194,320,46,"Cancel");
     }
@@ -276,7 +282,7 @@ void list() {
   if (networks<=0) label(10,90,networks<0?"Scan failed":"No networks");
   for (int j=0;j<4 && page+j<networks;++j) {
     int i=page+j, y=36+j*40;
-    lcd.fillRoundRect(2,y+1,316,38,4,panel);
+    graphics().fillRoundRect(2,y+1,316,38,4,panel);
     label(10,y+6,visible(WiFi.SSID(i)),ST77XX_WHITE,1);
     String info=WiFi.channel(i)>14?"5 GHz   ":"2.4 GHz ";
     info+=String(WiFi.RSSI(i))+" dBm    ";
@@ -296,6 +302,8 @@ void scan() {
 }
 bool polling=false, deferred=false;
 Point deferredTap{};
+hub::Snapshot pollView{};
+uint32_t deferredAt=0;
 uint32_t lastPoll;
 int selected, favPage=0;
 char digits[8]{};
@@ -318,21 +326,21 @@ void manualNumber() {
   hubActivity=millis();
   unsigned node=hub::parseNumber(digits);
   bool locked=hub::protectedNode(node);
-  lcd.fillRect(80,0,160,48,bg);
+  graphics().fillRect(80,0,160,48,bg);
   const char *value=*digits?digits:"Node #";
   label(160-9*strlen(value),locked?3:12,value,locked?ST77XX_YELLOW:mint,3);
   if (locked) label(106,32,"Node protected",ST77XX_YELLOW,1);
-  button(padEdge(2),192,320-padEdge(2),48,"Next",hub::allowed(node));
+  button(padEdge(2),192,320-padEdge(2),48,polling?"Wait":"Next",!polling && hub::allowed(node));
 }
 void manualPad() {
   screen=MANUAL;
-  lcd.fillScreen(bg);
+  graphics().fillScreen(bg);
   button(0,0,80,48,"Back");
   button(240,0,80,48,"Clear");
   for (int i=0;i<11;++i) {
     int col=i%3,x=padEdge(col),w=padEdge(col+1)-x,y=(i/3+1)*48;
     if (i==9) { button(x,y,w,48,"Delete"); continue; }
-    lcd.fillRoundRect(x+2,y+2,w-4,44,6,panel);
+    graphics().fillRoundRect(x+2,y+2,w-4,44,6,panel);
     label(x+(w-24)/2,y+8,String(i==10?0:i+1),ST77XX_WHITE,4);
   }
   manualNumber();
@@ -376,7 +384,7 @@ void tileLine(int x,int y,const String &text,uint16_t color) {
   const int n=text.length();
   int left=x+(160-tileWidth(n))/2;
   for (int k=0;k<n;++k)
-    lcd.drawChar(left+k*tilePitch(n),y,text[k],color,color,tileScale(n),3);
+    graphics().drawChar(left+k*tilePitch(n),y,text[k],color,color,tileScale(n),3);
 }
 void linkedNodes(const hub::Snapshot &v,bool automatic) {
   static hub::Link previous[4]{};
@@ -391,7 +399,7 @@ void linkedNodes(const hub::Snapshot &v,bool automatic) {
   oldPage=linkPage;
   oldCount=v.count;
   memcpy(previous,rows,sizeof rows);
-  lcd.fillScreen(bg);
+  graphics().fillScreen(bg);
   label(6,8,v.count<0?String("Offline"):"Links "+String(v.count),mint);
   label(132,11,site.node,ST77XX_WHITE,1);
   centered(202,8,94,String(linkPage+1)+"/"+String(pages),ST77XX_WHITE,2);
@@ -402,7 +410,7 @@ void linkedNodes(const hub::Snapshot &v,bool automatic) {
     const auto &row=rows[i];
     int y=34+40*i;
     bool spoke=hub::protectedNode(hub::parseNumber(row.node));
-    lcd.fillRoundRect(3,y,314,38,5,spoke?0x124B:panel);
+    graphics().fillRoundRect(3,y,314,38,5,spoke?0x124B:panel);
     String number=visible(row.node);
     int scale=number.length()<=7?3:number.length()<=11?2:1;
     label(9,y+(38-scale*8)/2,number,ST77XX_WHITE,scale);
@@ -418,7 +426,7 @@ void linkedNodes(const hub::Snapshot &v,bool automatic) {
 }
 uint32_t promptAt;
 void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nullptr) {
-  if (const char *fingerprint=trust::pending()) {
+  if (const char *fingerprint=polling?nullptr:trust::pending()) {
     deferred=false;
     autoOpen=false;
     wipeLogin();
@@ -441,7 +449,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
     promptAt=millis();
     return;
   }
-  const auto &v=hub::view();
+  const auto &v=polling?pollView:hub::view();
   static hub::Snapshot previous{};
   lastPoll=millis();
   if (!automatic) hubActivity=lastPoll;
@@ -459,7 +467,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
   previous=v;
   if (same) return;
   screen=HUB;
-  lcd.fillRect(0,0,320,52,bg);
+  graphics().fillRect(0,0,320,52,bg);
   label(6,4,site.node,mint);
   bool valid=v.count>=0;
   const char *state=!valid?"OFFLINE":v.rx&&v.tx?"RX/TX":v.tx?"TX":v.rx?"RX":v.active?"LINKED":"IDLE";
@@ -474,7 +482,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
   if (favPage>=pages) favPage=0;
   if (!keepGrid) for (int i=0;i<4;++i) {
     int j=favPage*4+i, x=(i%2)*160, y=52+i/2*52;
-    lcd.fillRect(x,y,160,52,bg);
+    graphics().fillRect(x,y,160,52,bg);
     if (j>=v.favorites.size) continue;
     const auto &c=v.favorites.rows[j];
     bool active=v.active&(1u<<j);
@@ -482,7 +490,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
     bool locked=hub::protectedNode(c.node);
     bool yellow=(highlight&(1u<<j)) || (active && mode=='C');
     uint16_t fill=locked?0x39C7:yellow?ST77XX_YELLOW:!active?panel:mode=='R'?0x21AE:0x0344;
-    lcd.fillRoundRect(x+2,y+1,156,50,5,fill);
+    graphics().fillRoundRect(x+2,y+1,156,50,5,fill);
     String call=visible(c.call);
     bool hasCall=call.length() && call!="-";
     tileLine(x,y+(hasCall?3:15),String(c.node),yellow?bg:ST77XX_WHITE);
@@ -491,7 +499,7 @@ void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nul
   if (valid && !v.favorites.size) centered(0,86,320,"No favorites",mint,2);
   if (keepButtons) return;
   // Clear gaps and rounded corners left by the previous screen.
-  lcd.fillRect(0,156,320,84,bg);
+  graphics().fillRect(0,156,320,84,bg);
   if (message) return;
   button(0,156,64,40,"<",favPage>0);
   button(64,156,124,40,"Manual",true);
@@ -511,12 +519,13 @@ void options() {
 }
 void choose(int i) {
   selected=i;
-  const auto &v=hub::view();
+  const auto &v=polling?pollView:hub::view();
   bool linked=v.active&(1u<<i);
   hubScreen(false,1u<<i,linked?"Selected link - disconnect?":
     switching?"Switch favorites - protected nodes skipped":"Keep other favorites connected");
   screen=CHOOSE;
-  if (linked) button(0,156,320,42,"Disconnect");
+  if (polling) button(0,156,320,42,"Checking links...");
+  else if (linked) button(0,156,320,42,"Disconnect");
   else {
     button(0,156,160,42,"Connect",true);
     button(160,156,160,42,"Monitor");
@@ -544,13 +553,13 @@ int minimum() { return entry==NETWORK?8:entry==USERNAME?2:1; }
 const char *action() { return entry==NETWORK?"Join":entry==USERNAME?"Next":"Login"; }
 char *inputBuffer() { return entry==NETWORK?candidate.password:entry==USERNAME?account:secret; }
 void mask() {
-  lcd.fillRect(0,19,320,23,bg);
+  graphics().fillRect(0,19,320,23,bg);
   if (entry==USERNAME) {
     label(9,24,account,mint,1);
     return;
   }
   label(9,22,String(typed)+" / 63",mint);
-  for (int i=0;i<typed;++i) lcd.drawFastVLine(111+i*3,25,9,mint);
+  for (int i=0;i<typed;++i) graphics().drawFastVLine(111+i*3,25,9,mint);
 }
 void keys() {
   title(KEYS,"");
@@ -682,19 +691,28 @@ void press(Point p) {
       notice=vehicle::forget()?"Login removed":"Removal incomplete";
       return home();
     case HUB: {
-      // Only the non-command grid can defer touches. Recheck the new
-      // snapshot before opening an action sheet.
+      // Local navigation can use the immutable pre-poll view. The worker
+      // writes to the opposite link bank. Never defer a command button.
       if (polling) {
-        if (!deferred) { deferredTap=p; deferred=true; }
-        break;
-      }
-      if (hub::busy()) break;
+        bool canSelect=pollView.count>=0 && pollView.signedIn && !viewingLinks &&
+          ((y>=52 && y<156) || (y>=156 && y<196 && x>=64 && x<188));
+        const bool local=canSelect || (viewingLinks ? y>=196 && (x<156 || x>=260) :
+          (y>=156 && y<196 && (x<64 || x>=256)) || (y>=196 && x>=106 && x<214));
+        if (!local) {
+          if (!deferred) {
+            deferredTap=p; deferred=true; deferredAt=millis();
+            graphics().fillCircle(309,10,5,ST77XX_YELLOW);
+          }
+          break;
+        }
+        deferred=false;
+      } else if (hub::busy()) break;
       hubActivity=millis();
-      const auto &v=hub::view();
+      const auto &v=polling?pollView:hub::view();
       if (viewingLinks) {
         if (y<196) break;
         if (x<60) { if (linkPage>0) --linkPage; }
-        else if (x<156) { viewingLinks=false; lcd.fillRect(0,156,320,84,bg); }
+        else if (x<156) { viewingLinks=false; graphics().fillRect(0,156,320,84,bg); }
         else if (x<260) { hub::refresh(); return loading(); }
         else if (linkPage+1<hub::linkPages(v.count)) ++linkPage;
         return hubScreen();
@@ -729,7 +747,7 @@ void press(Point p) {
       int key=padKey(x,y);
       if (key<0) break;
       if (key==11) {
-        if (hub::allowed(hub::parseNumber(digits))) manualActions();
+        if (!polling && hub::allowed(hub::parseNumber(digits))) manualActions();
         break;
       }
       int len=strlen(digits);
@@ -754,6 +772,7 @@ void press(Point p) {
       break;
     }
     case MANUAL_CONFIRM:
+      if (polling) break;
       if (y<165 || y>=231) break;
       if (x<160) return manualPad();
       showCommand(0,manualAction==hub::Action::Drop?"Disconnecting...":"Connecting...");
@@ -761,6 +780,7 @@ void press(Point p) {
       return;
     case CHOOSE:
       if (y>=198) return hubScreen();
+      if (polling) break;
       if (y>=156) {
         auto cmd=(hub::view().active&(1u<<selected))?hub::Action::Drop:
                  x<160?hub::Action::Connect:hub::Action::Monitor;
@@ -961,7 +981,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.19.1");
+  Serial0.println("AllStar-CYD Community 0.20.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -980,12 +1000,12 @@ void setup() {
   if (storage) brightness=prefs.getUChar("brightness",0)%3;
   if (brightness) analogWrite(TFT_BL,levels[brightness]);
   SPI.begin(6,2,7,-1);
-  lcd.init(240,320);
-  lcd.setSPISpeed(20000000);
+  display.init(240,320);
+  display.setSPISpeed(20000000);
   orientDisplay(storage && prefs.getBool("flip180",false));
-  lcd.invertDisplay(false);
-  lcd.setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.19.1");
+  display.invertDisplay(false);
+  graphics().setTextWrap(false);
+  title(HOME,"AllStar-CYD 0.20.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -999,6 +1019,11 @@ void setup() {
     if (prefs.getBytes("wifi",&saved,sizeof saved)!=sizeof saved ||
         saved.name[32] || saved.password[63] || strlen(saved.password)<8) saved={};
   }
+  if (frame.begin()) {
+    surface=&frame;
+    graphics().setTextWrap(false);
+    Serial0.println("UI PSRAM frame ready");
+  } else Serial0.println("UI direct display fallback");
   WiFi.persistent(false);
   webTrial=storage && portal::take(prefs,trialSettings);
   bool manual=storage && prefs.getBool("webOnce",false);
@@ -1009,7 +1034,7 @@ void setup() {
       prefs.getBytes("touch",&cal,sizeof cal)!=sizeof cal || !cal.valid()) target();
   else resume();
 }
-void loop() {
+void updateUI() {
   Point p;
   if (screen==WEB_SETUP) {
     Point xy;
@@ -1026,10 +1051,24 @@ void loop() {
 
   if (polling && !hub::busy()) {
     polling=false;
-    hubScreen(true);
-    if (screen==CERT_CONFIRM) return;
-    lcd.fillRect(300,4,18,14,bg);
-    if (deferred && WiFi.status()==WL_CONNECTED) press(deferredTap);
+    const auto &fresh=hub::view();
+    bool usable=fresh.signedIn && fresh.count>=0 && !trust::pending() &&
+                WiFi.status()==WL_CONNECTED && vpn::ready();
+    if (screen==MANUAL && usable) {
+      manualNumber();
+    } else if (screen==CHOOSE && usable &&
+               fresh.favorites.sameNodes(pollView.favorites) &&
+               fresh.active==pollView.active && fresh.spokes==pollView.spokes) {
+      choose(selected);
+    } else {
+      hubScreen(screen==HUB);
+    }
+    if (screen!=HUB) { deferred=false; return; }
+    graphics().fillRect(300,4,18,14,bg);
+    // Never replay an old selection against a different catalog or login.
+    if (deferred && millis()-deferredAt<1500 && WiFi.status()==WL_CONNECTED &&
+        fresh.signedIn==pollView.signedIn && fresh.reconnecting==pollView.reconnecting &&
+        fresh.favorites.sameNodes(pollView.favorites)) press(deferredTap);
     deferred=false;
   }
   if (!polling && !hub::busy() && !vpn::ready() &&
@@ -1042,9 +1081,11 @@ void loop() {
     home();
   }
   if (screen==HUB && !polling && millis()-lastPoll>=(hub::view().reconnecting?3000u:hub::view().count<0?20000u:5000u) &&
+      !held && millis()-hubActivity>=700 &&
       (vehicle::enabled() || millis()-hubActivity<120000 || !hub::view().signedIn) && WiFi.status()==WL_CONNECTED) {
+    pollView=hub::view();
     polling=true;
-    lcd.fillCircle(309,10,4,mint);
+    graphics().fillCircle(309,10,4,mint);
     hub::refresh(false);
   }
   bool onHub=screen==HUB || screen==OPTIONS || screen==CHOOSE ||
@@ -1076,5 +1117,9 @@ void loop() {
     if (screen==TAIL_MENU && displayedVpn!=vpn::status()) tailMenu();
     if (screen==HOME && online && autoOpen && vpn::ready()) openDashboard();
   }
-  delay(screen==HUB?5:10);
+}
+void loop() {
+  updateUI();
+  frame.flush(display);
+  delay(5);
 }

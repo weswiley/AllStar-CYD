@@ -45,11 +45,13 @@ def generate(name,text):
 
 anchor="static void wg_publish_session_state(microlink_t *ml) {"
 src=replace_once(src,anchor,anchor+"""
-    unsigned region=0;
+    unsigned region=0, path=0;
     for (int i=0;i<ml->peer_count;++i)
-        if (ml->peers[i].active && ml->peers[i].vpn_ip==ml->config.priority_peer_ip)
+        if (ml->peers[i].active && ml->peers[i].vpn_ip==ml->config.priority_peer_ip) {
             region=ml->peers[i].derp_region;
-    cyd_hub_region(region);""")
+            path=ml->peers[i].has_direct_path ? 2 : 1;
+        }
+    cyd_hub_region(region,path);""")
 generate("ml_wg_mgr.c",src)
 coord=(ml/"src/ml_coord.c").read_text(encoding="utf8")
 coord=replace_once(coord,'"PreferredDERP", ML_DERP_REGION','"PreferredDERP", cyd_advertised_region()')

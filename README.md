@@ -68,6 +68,29 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.20.0 beta
+
+The NM-CYD-C5 uses a 153,600-byte RGB565 canvas in PSRAM. The UI transfers
+adjacent changed 16-row strips together at 20 MHz and falls back to direct
+drawing if allocation fails. The UI loop owns both the ST7789 and XPT2046
+on shared SPI. Rotation remains a panel setting. Slow transfers of 100 ms
+or more report row count and elapsed time on serial.
+
+During a background read, page arrows, Links, favorite selection and manual
+number entry can use the last completed snapshot. Wait for the fresh check
+before choosing a command. A changed favorite list, active mask or protected
+link mask cancels a pending selection. Commands retain the separate live
+preflight. Menu taps queued during a poll expire after 1.5 seconds.
+
+Some successful opens in testing on 0.19.1 exceeded its 3-second background
+socket timeout. Tailscale background sockets now allow 5 seconds. Station
+Wi-Fi requests power saving off to reduce wake latency at the cost of higher
+power consumption. For slow or failed requests, compare Hub timing open
+(connection including TLS), headers and body with Tailnet peerHint, local
+and peer relay regions and Wi-Fi RSSI. The path hint reflects peer state
+and cannot prove which route a packet took. No relay change is triggered
+by an HTTP delay alone.
+
 ## Version 0.19.1 beta
 
 A failed status or permission refresh with a valid session shows RETRYING.

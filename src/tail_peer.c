@@ -14,7 +14,14 @@ bool cyd_peer_ready(microlink_t *client, uint32_t ip, bool request, int *queued)
 extern uint16_t cyd_next_region(uint64_t,bool,uint16_t,uint16_t,const uint16_t *,unsigned);
 static atomic_uint hub_region, requested, connected_region, announced;
 static unsigned announcing;
-void cyd_hub_region(unsigned region) { atomic_store(&hub_region,region); }
+static atomic_uint peer_path;
+void cyd_hub_region(unsigned region,unsigned path) {
+    atomic_store(&hub_region,region);
+    atomic_store(&peer_path,path);
+}
+unsigned cyd_peer_path(void) { return atomic_load(&peer_path); }
+unsigned cyd_peer_region(void) { return atomic_load(&hub_region); }
+unsigned cyd_connected_region(void) { return atomic_load(&connected_region); }
 unsigned cyd_requested_region(void) { return atomic_load(&requested); }
 void cyd_relay_connected(unsigned region) { atomic_store(&connected_region,region); }
 unsigned cyd_advertised_region(void) {

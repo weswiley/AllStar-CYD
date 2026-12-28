@@ -223,7 +223,7 @@ bool take(Preferences &store, Trial &out) {
     !out.site.node[7] && out.keep.valid(hub::parseNumber(out.site.node)) && out.flip180<=1 && out.brightness<3 && !out.wifi.name[32] && !out.wifi.password[63] &&
     (!out.wifi.name[0] || strlen(out.wifi.password)>=8);
 }
-bool start(Preferences &store,Adafruit_ST7789 &lcd,bool saved,bool switching,uint8_t brightness,bool flipped) {
+bool start(Preferences &store,Adafruit_GFX &lcd,bool saved,bool switching,uint8_t brightness,bool flipped) {
   prefs=&store; hasWifi=saved; switchFav=switching; light=brightness; rotated=flipped;
   if (!WiFi.mode(WIFI_AP) || !WiFi.setBandMode(WIFI_BAND_MODE_2G_ONLY)) return false;
   // Compatibility mode for setup only. Normal STA operation retains Wi-Fi 6.

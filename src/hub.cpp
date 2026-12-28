@@ -11,6 +11,9 @@
 #include "tls_memory.h"
 #include "trust.h"
 
+extern "C" unsigned cyd_peer_path(void);
+extern "C" unsigned cyd_peer_region(void);
+extern "C" unsigned cyd_connected_region(void);
 namespace hub {
 namespace {
 const char *const id=site.node;
@@ -35,10 +38,16 @@ struct Request {
   const char *stage=nullptr;
   uint32_t start=0, opened=0, headers=0;
   void finish() {
-    if (stage && pending.action!=Action::None) {
+    if (stage && (pending.action!=Action::None || millis()-start>=1200 || failure)) {
       const uint32_t total=millis()-start;
       const uint32_t h=headers?headers:total;
       const uint32_t o=opened?opened:h;
+      if (vpn::enabled()) {
+        unsigned path=cyd_peer_path();
+        Serial0.printf("Tailnet peerHint=%s relay=%u peerRelay=%u rssi=%d\n",
+          path==2?"direct":path==1?"relay":"unknown",cyd_connected_region(),
+          cyd_peer_region(),int(WiFi.RSSI()));
+      }
       Serial0.printf("Hub timing %s %s open=%lu headers=%lu body=%lu ms\n",
           stage,reused?"reuse":"new",(unsigned long)o,(unsigned long)(h-o),(unsigned long)(total-h));
     }
@@ -131,7 +140,8 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   trust::configure(c);
   if (site.tlsName[0]) c.common_name=site.tlsName;
   c.addr_type=HTTP_ADDR_TYPE_INET;
-  c.timeout_ms=login?15000:syncRequested?9000:3000;
+  // Observed successful tunnel opens near 3.9 s exceed the old 3 s poll limit.
+  c.timeout_ms=login?15000:syncRequested?9000:vpn::enabled()?5000:3000;
   if (login) c.buffer_size=4096; // Keep the login cookie headers together.
   c.disable_auto_redirect=true;
   c.event_handler=header;

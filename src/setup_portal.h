@@ -14,7 +14,7 @@ struct Trial {
   uint8_t replaceLogin;
   uint8_t car, switching, brightness, flip180;
 };
-bool start(Preferences &store, Adafruit_ST7789 &display, bool saved, bool switching, uint8_t brightness,bool flipped);
+bool start(Preferences &store, Adafruit_GFX &display, bool saved, bool switching, uint8_t brightness,bool flipped);
 bool tick();
 void stop();
 bool take(Preferences &store, Trial &out);
