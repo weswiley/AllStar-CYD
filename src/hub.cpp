@@ -20,6 +20,33 @@ const char *const id=site.node;
 std::atomic<bool> running{false};
 Snapshot snapshot{}, published{};
 Plan pending{};
+uint32_t commandStart=0;
+std::atomic<bool> acceptedByHub{false};
+// Only the UI owns these fields. The prefetch task hands the HTTP channel
+// back via ready. It has no command body and never touches published links.
+bool preparing=false, abandoned=false, submitted=false;
+Plan requested{};
+std::atomic<bool> ready{false};
+int preparedCode=0;
+uint32_t preparedAt=0;
+bool consumePrepared=false;
+constexpr bool freshPermission(int code,uint32_t age) {
+  return code==200 && age<=2000;
+}
+static_assert(freshPermission(200,2000) && !freshPermission(200,2001));
+static_assert(!freshPermission(403,0) && !freshPermission(-1,0));
+enum class Step { Wait, Discard, Execute };
+constexpr Step handoff(bool cancelled,bool confirmed,bool fresh,bool authorized) {
+  if (cancelled || !authorized) return Step::Discard;
+  if (confirmed) return Step::Execute;
+  return fresh?Step::Wait:Step::Discard;
+}
+static_assert(handoff(true,true,true,true)==Step::Discard);
+static_assert(handoff(false,false,true,true)==Step::Wait);
+static_assert(handoff(false,false,false,true)==Step::Discard);
+static_assert(handoff(false,true,true,false)==Step::Discard);
+static_assert(handoff(false,true,false,true)==Step::Execute); // fresh GET
+static_assert(handoff(false,true,true,true)==Step::Execute);
 unsigned expected;
 unsigned requiredSpokes;
 char form[384]{};
@@ -346,7 +373,10 @@ const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confir
   unsigned events=0;
   uint32_t first=0;
   auto fail=[](const char *reason){ snapshot.count=-1; return reason; };
-  while (events ? millis()-first<2000 : millis()-since<(syncRequested?12000u:3000u)) {
+  // Once AllScan reports a link in progress, allow two more seconds for
+  // the 500 ms status feed to settle before paying for another TLS open.
+  uint32_t window=2000;
+  while (events ? millis()-first<window : millis()-since<(syncRequested?12000u:3000u)) {
     int n=esp_http_client_read(h,chunk,sizeof chunk);
     if (n==-ESP_ERR_HTTP_EAGAIN) continue;
     if (n<0) return fail("Status network error");
@@ -373,6 +403,9 @@ const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confir
           Serial0.printf("Hub stream event %u at %lu ms %s\n",events,
                          (unsigned long)(millis()-since),wait?"pending":"stop");
         if (!wait) return result;
+        if (watch.kind==Watch::Target)
+          for (int j=0;j<catalog.size;++j)
+            if (catalog.rows[j].node==pending.target && snapshot.modes[j]=='C') window=4000;
         // Continue in this chunk so adjacent nodes events are never lost.
       }
       else if (!*line) nodes=false;
@@ -404,7 +437,16 @@ bool parseChannels(cJSON *items,Catalog &out) {
 }
 int permission(const char *&reason) {
   Request &r=channel;
-  int code=openRequest(r,false,nullptr,true);
+  int code;
+  if (consumePrepared && freshPermission(preparedCode,millis()-preparedAt)) {
+    consumePrepared=false;
+    code=preparedCode;
+    Serial0.printf("Hub permission head start age=%lu ms\n",(unsigned long)(millis()-preparedAt));
+  } else {
+    if (consumePrepared) r.reset();
+    consumePrepared=false;
+    code=openRequest(r,false,nullptr,true);
+  }
   if (code==401 || code==403) { reason="Permission denied"; return -2; }
   if (code!=200) {reason=r.failure;return -1;}
   constexpr int limit=65536;
@@ -559,7 +601,7 @@ const char *fetch(bool statusOnly=false,Confirmation watch={}) {
     if (!line) return "PSRAM unavailable";
     // A live event stream never ends. Bound waits for a partial block,
     // keeping the overall event deadline when the next packet is late.
-    esp_http_client_set_timeout_ms(r.client,250);
+    esp_http_client_set_timeout_ms(r.client,pending.action==Action::None?250:80);
     const char *result=readEvents(r.client,line,capacity,watch);
     free(line);
     // reset() wipes issued. Accept renewal only from a verified hub response.
@@ -600,6 +642,7 @@ bool sendOne(unsigned node,Action action) {
     "localnode=%s&remotenode=%u&button=%s&perm=false&autodisc=false&automondisc=false",
     id,node,verb);
   Request &r=channel;
+  acceptedByHub=false;
   if (openRequest(r,false,body)!=200) return false;
   char reply[256]{};
   int n=esp_http_client_read(r.client,reply,sizeof reply-1);
@@ -608,7 +651,13 @@ bool sendOne(unsigned node,Action action) {
   snprintf(connected,sizeof connected,"Connect %s to ",id);
   const char *prefix=action==Action::Connect?connected:
     action==Action::Monitor?"Monitor ":"Disconnect ";
-  return n>0 && !strncmp(reply,prefix,strlen(prefix));
+  const bool accepted=n>0 && !strncmp(reply,prefix,strlen(prefix));
+  if (accepted && (action!=Action::Drop || pending.manual ||
+      (!pending.target && __builtin_popcount(expected & pending.dropMask)==1)))
+    acceptedByHub=true;
+  Serial0.printf("Hub command %s after %lu ms\n",accepted?"accepted":"unconfirmed",
+                 (unsigned long)(millis()-commandStart));
+  return accepted;
 }
 
 const char *execute() {
@@ -677,9 +726,11 @@ static_assert(!reconnecting(false,false,false,-1));
 static_assert(!reconnecting(true,true,true,-1));
 
 void worker(void *) {
-  uint32_t start=millis();
+  uint32_t start=commandStart;
   snapshot.status=execute();
+  consumePrepared=false;
   channel.reset();
+  acceptedByHub=false;
   if (pending.action!=Action::None) {
     const char *verb=pending.action==Action::Connect?"connect":pending.action==Action::Monitor?"monitor":
                      pending.action==Action::Drop?"disconnect":"disconnect-favorites";
@@ -699,7 +750,8 @@ void worker(void *) {
   running.store(false);
   vTaskDelete(nullptr);
 }
-void launch(Plan job={},bool sync=true) {
+void launch(Plan job={},bool sync=true,uint32_t started=millis()) {
+  commandStart=started;
   syncRequested=sync;
   pending=job;
   snapshot={};
@@ -707,10 +759,24 @@ void launch(Plan job={},bool sync=true) {
   running.store(true);
   if (xTaskCreate(worker,"allscan",14336,nullptr,1,nullptr)!=pdPASS) {
     explicit_bzero(form,sizeof form);
+    channel.reset();
+    consumePrepared=false;
     snapshot.status="Low memory";
     published=snapshot;
     running.store(false);
   }
+}
+void prepareWorker(void*) {
+  preparedCode=openRequest(channel,false,nullptr,true);
+  preparedAt=millis();
+  ready.store(true);
+  vTaskDelete(nullptr);
+}
+void submit(Plan job) {
+  if (!preparing) return launch(job);
+  requested=job;
+  commandStart=millis();
+  submitted=true;
 }
 char *encode(char *dest,const char *p) {
   constexpr char hex[]="0123456789ABCDEF";
@@ -725,6 +791,41 @@ char *encode(char *dest,const char *p) {
 }
 } // namespace
 bool busy() { return running.load(); }
+bool verifying() { return acceptedByHub.load(); }
+
+void prepareControl() {
+  if (busy() || !published.signedIn || published.count<0 || !vpn::ready() ||
+      !session.valid() || session.expired() || checkAccess || form[0]) return;
+  pending={};
+  syncRequested=true;
+  abandoned=submitted=false;
+  ready.store(false);
+  preparing=true;
+  running.store(true);
+  if (xTaskCreate(prepareWorker,"hub-read",14336,nullptr,1,nullptr)!=pdPASS) {
+    preparing=false;
+    running.store(false);
+  }
+}
+
+void serviceControl(bool selecting) {
+  if (!preparing) return;
+  if (!selecting && !submitted) abandoned=true;
+  if (!ready.load()) return;
+  const bool fresh=freshPermission(preparedCode,millis()-preparedAt);
+  const auto step=handoff(abandoned,submitted,fresh,WiFi.status()==WL_CONNECTED &&
+      vpn::ready() && session.valid() && !session.expired() && !trust::pending());
+  if (step==Step::Wait) return;
+  preparing=false;
+  if (step==Step::Execute) {
+    if (!fresh) channel.reset();
+    consumePrepared=fresh;
+    launch(requested,true,commandStart);
+    return;
+  }
+  channel.reset();
+  running.store(false);
+}
 const Snapshot &view() { return published; }
 void clear() {
   if (busy()) return;
@@ -740,11 +841,11 @@ void login(const char *name,const char *pass) {
   launch();
 }
 void control(int index,Action action,bool replace) {
-  if (busy() || !published.signedIn || published.count<0) return;
+  if ((busy() && (!preparing || submitted || abandoned)) || !published.signedIn || published.count<0) return;
   expected=published.active;
   requiredSpokes=published.spokes;
   Plan job=plan(published.favorites,expected,index,action,replace);
-  if (job.dropMask || job.target) launch(job);
+  if (job.dropMask || job.target) submit(job);
 }
 void resumeVehicle() {
   if (busy() || !vehicle::enabled()) return;
@@ -753,12 +854,12 @@ void resumeVehicle() {
   launch();
 }
 void manual(unsigned node,Action action) {
-  if (busy() || !published.signedIn || published.count<0) return;
+  if ((busy() && (!preparing || submitted || abandoned)) || !published.signedIn || published.count<0) return;
   Plan job=manualPlan(node,action);
   if (!job.target) return;
   expected=published.active;
   requiredSpokes=published.spokes;
-  launch(job);
+  submit(job);
 }
 void refresh(bool sync) { if (!busy()) launch({},sync); }
 }

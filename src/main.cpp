@@ -173,7 +173,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.21.0");
+  title(HOME,"AllStar-CYD 0.22.0");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -466,7 +466,7 @@ void linkedNodes(const hub::Snapshot &v,bool automatic) {
 }
 uint32_t promptAt;
 void hubScreen(bool automatic=false,unsigned highlight=0,const char *message=nullptr) {
-  if (const char *fingerprint=polling?nullptr:trust::pending()) {
+  if (const char *fingerprint=(polling || hub::busy())?nullptr:trust::pending()) {
     deferred=false;
     autoOpen=false;
     wipeLogin();
@@ -571,8 +571,11 @@ void choose(int i) {
     button(160,156,160,42,"Monitor");
   }
   button(0,198,320,42,"Cancel");
+  if (!polling) hub::prepareControl();
 }
+bool showedAcceptance=false;
 void showCommand(unsigned mask,const char *action) {
+  showedAcceptance=false;
   // Render from the last published snapshot before starting the worker.
   // LOADING ignores additional taps without replacing the grid.
   hubScreen(false,mask,action);
@@ -811,6 +814,7 @@ void press(Point p) {
       if (y<88 || !hub::allowed(hub::parseNumber(digits))) break;
       hubActivity=millis();
       manualAction=x<160?hub::Action::Connect:hub::Action::Drop;
+      hub::prepareControl();
       title(MANUAL_CONFIRM,x<160?"Connect to hub?":"Disconnect from hub?");
       label(10,48,digits,mint,4);
       label(10,98,"Only this node changes");
@@ -848,6 +852,7 @@ void press(Point p) {
       }
       if (y<116) {
         if (!hub::view().active) return hubScreen();
+        hub::prepareControl();
         title(DROP_GROUP,"Disconnect favorites?");
         label(8,64,"Only linked favorites");
         label(8,94,"Protected nodes skipped",mint);
@@ -1029,7 +1034,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.21.0");
+  Serial0.println("AllStar-CYD Community 0.22.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -1053,7 +1058,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   display.invertDisplay(false);
   graphics().setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.21.0");
+  title(HOME,"AllStar-CYD 0.22.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -1095,8 +1100,14 @@ void updateUI() {
     return;
   }
   if (tap(p)) press(p);
+  hub::serviceControl(screen==CHOOSE || screen==MANUAL_CONFIRM || screen==DROP_GROUP);
   if (screen==UPDATES) updateTick();
   if (screen==LOADING && !hub::busy()) hubScreen();
+  else if (screen==LOADING && !showedAcceptance && hub::verifying()) {
+    showedAcceptance=true;
+    graphics().fillRect(0,156,320,44,bg);
+    centered(0,170,320,"Accepted - checking link",mint,2);
+  }
 
   if (polling && !hub::busy()) {
     polling=false;
@@ -1129,7 +1140,7 @@ void updateUI() {
     notice="";
     home();
   }
-  if (screen==HUB && !polling && millis()-lastPoll>=(hub::view().reconnecting?3000u:hub::view().count<0?20000u:5000u) &&
+  if (screen==HUB && !polling && !hub::busy() && millis()-lastPoll>=(hub::view().reconnecting?3000u:hub::view().count<0?20000u:5000u) &&
       !held && millis()-hubActivity>=700 &&
       (vehicle::enabled() || millis()-hubActivity<120000 || !hub::view().signedIn) && WiFi.status()==WL_CONNECTED) {
     pollView=hub::view();

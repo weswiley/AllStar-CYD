@@ -99,6 +99,9 @@ struct Snapshot {
   Catalog favorites;
 };
 bool busy();
+bool verifying();
+void prepareControl();
+void serviceControl(bool selecting);
 void refresh(bool sync=true);
 void manual(unsigned node,Action action);
 void resumeVehicle();

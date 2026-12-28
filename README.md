@@ -131,6 +131,21 @@ data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
 
+## Version 0.22.0 beta
+
+Opening a favorite, manual confirmation or group disconnect starts a
+read-only permission request while you decide. A successful response can
+be used for up to two seconds. After that, the controller checks again.
+Cancel discards the request. No command is sent until you confirm, and the
+controller still checks the current links and protected nodes first.
+
+**Accepted - checking link** means AllScan accepted the command. The
+controller waits for live status before reporting the result. If the
+favorite enters the connecting state, the stream can stay open for up to
+four seconds to avoid another HTTPS connection. A slow link that stays
+pending may therefore take longer to reach the final read-only retry.
+Serial logs measure acceptance and total elapsed time from the command tap.
+
 ## Version 0.21.0 beta
 
 Adds manual GitHub release updates for the NM-CYD-C5 with the default
