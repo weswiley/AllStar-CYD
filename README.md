@@ -4,7 +4,10 @@ Native AllScan touchscreen controller for the RockBase NM-CYD-C5.
 This beta targets the ESP32-C5HR8 with 16 MB flash, 8 MB PSRAM,
 320 × 240 ST7789 and XPT2046. Other CYD boards may have different pinouts.
 
-**[Open the USB web installer](https://weswiley.github.io/AllStar-CYD/)**
+**[Open the USB web installer](https://weswiley.github.io/AllStar-CYD/)** · **[Update over Wi-Fi](#update-from-the-touchscreen)** · [Latest release](https://github.com/weswiley/AllStar-CYD/releases/latest)
+
+Already running **v0.21.0 or later**? Get over-the-air (OTA) updates directly
+from GitHub using **Settings → Updates**. No computer, browser or compiler required.
 
 ## Touchscreen preview
 
@@ -18,23 +21,38 @@ These screen renders use sample node numbers, call signs and release versions.
 | **Connecting a favorite** | **Disconnecting a favorite** |
 | ![Connecting to the highlighted favorite with two protected links](screenshots/connecting.png) | ![Disconnecting the highlighted favorite while skipping protected nodes](screenshots/disconnecting.png) |
 | **Connected nodes** | **Settings** |
-| ![Three connected nodes with two marked as protected](screenshots/links.png) | ![Display, Wi-Fi, AllScan, Tailscale and web setup controls](screenshots/settings.png) |
+| ![Three connected nodes with two marked as protected](screenshots/links.png) | ![Settings with Updates beside Web setup](screenshots/settings.png) |
 
 ## Update from the touchscreen
 
-Boards running v0.20.0 or earlier need one USB upgrade to v0.21.0 or later.
-After that, connect to Wi-Fi with internet access and tap **Settings → Updates
-→ Check**. The controller checks the [latest GitHub release](https://github.com/weswiley/AllStar-CYD/releases/latest)
-directly over HTTPS, independently of your AllScan connection. If the latest
-release has no OTA assets, the check reports that no OTA release is published.
+**First time using OTA?** Boards running v0.20.0 or earlier need one
+[USB upgrade](#install) to v0.21.0 or later. After that, the controller can
+reach GitHub over Wi-Fi even when AllScan is offline.
 
-| Check from the device | Review a newer version (example) |
+1. Park the vehicle, connect steady power and join Wi-Fi with internet access.
+2. Tap **Settings → Updates → Check**. If you see **Up to date**, tap **Back**.
+3. If a newer release is available, compare **Installed** and **Available**.
+   Tap **Back** to keep your version or **Install** to start the download.
+4. Keep power connected through the automatic restart. Open **Settings → Updates**
+   again to verify the installed version.
+
+| Check GitHub | No newer release |
 | :---: | :---: |
-| ![Check for a firmware update](screenshots/ota-check.png) | ![Confirm installation or go back](screenshots/ota-confirm.png) |
+| ![Firmware updates screen with the installed version and Check button](screenshots/ota-check.png) | ![Up to date appears when no newer release is available](screenshots/ota-current.png) |
+| **Review a newer version (example)** | **Installation progress** |
+| ![Compare versions and choose Install or Back](screenshots/ota-confirm.png) | ![Installation at 65 percent with a reminder to keep power connected](screenshots/ota-installing.png) |
 
-Tap **Install** only when parked with steady power. The device downloads
-the application, displays progress and restarts. **Back** leaves the
-installed version alone. Checks and installations are manual.
+**What stays saved?** OTA writes only the new application and boot selection.
+It leaves Wi-Fi settings, touchscreen calibration, saved AllScan login,
+Tailscale enrollment and protected nodes in place. You choose when to check
+and install.
+
+**If the check or download fails**, verify internet access and tap **Check**
+again. A failed download or checksum leaves the current firmware selected.
+**No OTA release published** means the latest release has no OTA metadata.
+
+<details>
+<summary>Firmware verification, rollback and USB recovery</summary>
 
 The updater checks the board identifier, version, length, ESP32-C5 image
 and SHA-256 digest before selecting the new boot slot. It trusts the GitHub
@@ -48,6 +66,8 @@ does not trigger rollback.
 After OTA, use the touchscreen for subsequent updates. The USB installer's
 **Upgrade only** always writes the first slot and cannot switch back from
 the second slot. Avoid a fresh install to troubleshoot a network error.
+
+</details>
 
 ## Install
 
