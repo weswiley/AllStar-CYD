@@ -51,6 +51,12 @@ and install.
 again. A failed download or checksum leaves the current firmware selected.
 **No OTA release published** means the latest release has no OTA metadata.
 
+Starting with v0.23.0, an interrupted firmware download gets up to three
+automatic retries during the same installation. Keep the controller powered
+while the retry counter is visible. If you are upgrading from v0.22.0,
+its older updater still handles that download. Automatic retries apply to
+the next update after v0.23.0 boots.
+
 <details>
 <summary>Firmware verification, rollback and USB recovery</summary>
 
@@ -130,6 +136,30 @@ The encryption key is stored on the device along with Wi-Fi and identity
 data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
+
+## Version 0.23.0 beta
+
+The dashboard can reuse AllScan's HTTPS event stream across background
+refreshes. It checks for fresh events from the configured hub and reconnects
+if the feed stalls. Every control operation starts with fresh link and
+permission checks. The background snapshot cannot authorize a command.
+
+With enough internal heap, a separate HTTPS connection carries the permission
+request and command. The live preflight stream can then confirm the final
+link change. The controller only reuses a fully drained HTTP response on
+the same interface for less than three seconds. It never replays a command
+after a network failure. Serial timing lines distinguish new and reused
+requests. Compare command acceptance and total elapsed times separately.
+
+Tailscale can start as soon as the clock synchronizes. The controller checks
+direct paths every two seconds instead of three and can request a handshake
+immediately after a relay change. The shorter interval adds some network
+traffic.
+
+The OTA updater retries metadata reads and uses HTTP byte ranges to resume
+a download. If the server returns the full file, the updater skips bytes
+already written. The full SHA-256 and ESP image checks still have to pass
+before the boot slot changes. A power cycle requires starting over.
 
 ## Version 0.22.0 beta
 

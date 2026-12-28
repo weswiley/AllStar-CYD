@@ -96,16 +96,21 @@ void tick(bool connected) {
   uint32_t now=millis();
   if (!started) {
     if (nextAttempt && int32_t(now-nextAttempt)<0) return;
-    nextAttempt=now+15000;
     if (time(nullptr)<1735689600) {
-      configTime(0,0,"time.cloudflare.com","pool.ntp.org");
+      static uint32_t lastSync=0;
+      if (!lastSync || now-lastSync>=15000) {
+        configTime(0,0,"time.cloudflare.com","pool.ntp.org");
+        lastSync=now;
+      }
       return show("Syncing clock");
     }
+    nextAttempt=now+15000;
     if (!client) {
       microlink_config_t cfg{};
       cfg.device_name=site.device;
       cfg.enable_derp=cfg.enable_stun=cfg.enable_disco=true;
       cfg.max_peers=8;
+      cfg.disco_heartbeat_ms=2000;
       cfg.priority_peer_ip=microlink_parse_ip(site.host);
       client=microlink_init(&cfg);
     }
@@ -123,6 +128,7 @@ void tick(bool connected) {
     default: return show("Connecting");
   }
   static unsigned previous=0, relay=0;
+  static uint32_t lastRequest=0;
   static uint32_t switched=0;
   unsigned requested=cyd_requested_region(), current=cyd_advertised_region();
   if (requested!=previous) {
@@ -132,10 +138,10 @@ void tick(bool connected) {
   }
   if (current!=relay) {
     relay=current;
+    lastRequest=0; // Ask promptly on the newly connected relay.
     Serial0.printf("Tailnet preferred relay %u\n",current);
   }
   // A first handshake can itself bring the netif link up.
-  static uint32_t lastRequest=0;
   bool request=!lastRequest || now-lastRequest>=8000;
   int queued=0;
   if (!cyd_peer_ready(client,microlink_parse_ip(site.host),request,&queued)) {

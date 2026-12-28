@@ -63,7 +63,9 @@ struct Request {
   bool stream=false, closeRequested=false, reusable=false;
   bool reused=false;
   const char *stage=nullptr;
-  uint32_t start=0, opened=0, headers=0;
+  uint32_t start=0, opened=0, headers=0, drainedAt=0;
+  uint32_t station=0;
+  bool tunneled=false;
   void finish() {
     if (stage && (pending.action!=Action::None || millis()-start>=1200 || failure)) {
       const uint32_t total=millis()-start;
@@ -132,9 +134,23 @@ esp_err_t header(esp_http_client_event_t *e) {
   return ESP_OK;
 }
 
-// One worker owns the handle. Never pool across user actions, sockets
-// with unread stream data, login attempts, or changes of tunnel interface.
-Request channel;
+// A single worker owns both handles. Only finite, drained responses may
+// persist between actions. A dashboard feed is never a control preflight.
+Request channel, live;
+char remainder[256];
+int remaining=0;
+bool dashboardFeed=false;
+uint32_t feedAt=0;
+void closeLive() {
+  live.reset();
+  remaining=0;
+  dashboardFeed=false;
+}
+constexpr bool withinLease(bool drained,uint32_t age,bool sameRoute) {
+  return drained && age<3000 && sameRoute;
+}
+static_assert(withinLease(true,2999,true) && !withinLease(true,3000,true));
+static_assert(!withinLease(true,0,false) && !withinLease(false,1,true));
 constexpr bool canReuse(bool complete,bool closeRequested,int bytes,int64_t declared,bool chunked,bool drained) {
   return complete && !closeRequested && bytes>0 && (chunked?drained:declared==bytes);
 }
@@ -146,11 +162,12 @@ static_assert(!canReuse(true,false,52,100,false,true));
 static_assert(!canReuse(true,false,52,-1,true,false));
 void finishFinite(Request &r,int bytes,bool drained) {
   r.finish();
+  r.drainedAt=millis();
   r.reusable=canReuse(esp_http_client_is_complete_data_received(r.client),r.closeRequested,
     bytes,esp_http_client_get_content_length(r.client),esp_http_client_is_chunked_response(r.client),drained);
 }
 
-// No redirects. Only an idempotent GET may reuse an existing socket.
+// A reused socket can retry only a GET. Never retry a POST after open.
 int openRequest(Request &r,bool login,const char *command=nullptr,bool permissions=false) {
   const char *stage=login?"Login":permissions?"Permission":command?"Command":"Status";
   if (!configured() || !vpn::ready()) return r.fail(stage,"VPN unavailable",-1);
@@ -170,12 +187,16 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   // Observed successful tunnel opens near 3.9 s exceed the old 3 s poll limit.
   c.timeout_ms=login?15000:syncRequested?9000:vpn::enabled()?5000:3000;
   if (login) c.buffer_size=4096; // Keep the login cookie headers together.
+  c.keep_alive_enable=true;
   c.disable_auto_redirect=true;
   c.event_handler=header;
   c.user_data=&r;
   c.method=(login||command)?HTTP_METHOD_POST:HTTP_METHOD_GET;
-  const bool reuse=!login && !command && r.client && r.reusable &&
+  const uint32_t station=uint32_t(WiFi.localIP());
+  const bool sameRoute=station && station==r.station && vpn::enabled()==r.tunneled &&
       (!vpn::enabled() || !strcmp(r.iface.ifr_name,r.bound));
+  const bool reuse=!login && r.client &&
+      withinLease(r.reusable,millis()-r.drainedAt,sameRoute);
   if (!reuse) r.reset();
   r.start=millis();
   r.stage=stage;
@@ -184,14 +205,17 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   if (reuse) {
     r.issued.wipe();
     r.closeRequested=r.stream=false;
+    esp_http_client_set_timeout_ms(r.client,c.timeout_ms);
     esp_http_client_delete_header(r.client,"Cookie");
     esp_http_client_delete_header(r.client,"Content-Type");
     if (esp_http_client_set_url(r.client,url)!=ESP_OK ||
-        esp_http_client_set_method(r.client,HTTP_METHOD_GET)!=ESP_OK) {
+        esp_http_client_set_method(r.client,c.method)!=ESP_OK) {
       r.reset();
-      return openRequest(r,false,nullptr,permissions);
+      return openRequest(r,false,command,permissions);
     }
   } else {
+    r.station=station;
+    r.tunneled=vpn::enabled();
     strlcpy(r.bound,r.iface.ifr_name,sizeof r.bound);
     r.client=esp_http_client_init(&c);
   }
@@ -209,7 +233,7 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
   int length=body?strlen(body):0;
   int rc=esp_http_client_open(h,length);
   r.opened=millis()-r.start;
-  if (rc!=ESP_OK && reuse) {
+  if (rc!=ESP_OK && reuse && !command) {
     r.reset();
     return openRequest(r,false,nullptr,permissions);
   }
@@ -228,7 +252,7 @@ int openRequest(Request &r,bool login,const char *command=nullptr,bool permissio
     if (rc!=length) return r.fail(stage,login?"Login send failed":"Command send failed",rc);
   }
   rc=esp_http_client_fetch_headers(h);
-  if (rc<0 && reuse) {
+  if (rc<0 && reuse && !command) {
     r.reset();
     return openRequest(r,false,nullptr,permissions);
   }
@@ -365,7 +389,7 @@ bool keepReading(Confirmation watch) {
   return false;
 }
 
-const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confirmation watch) {
+const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confirmation watch,bool follow=false) {
   char chunk[256];
   size_t used=0;
   bool nodes=false;
@@ -376,8 +400,14 @@ const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confir
   // Once AllScan reports a link in progress, allow two more seconds for
   // the 500 ms status feed to settle before paying for another TLS open.
   uint32_t window=2000;
-  while (events ? millis()-first<window : millis()-since<(syncRequested?12000u:3000u)) {
-    int n=esp_http_client_read(h,chunk,sizeof chunk);
+  while (follow ? millis()-since<window :
+         events ? millis()-first<window : millis()-since<(syncRequested?12000u:3000u)) {
+    int n;
+    if (follow && remaining) {
+      n=remaining;
+      memcpy(chunk,remainder,n);
+      remaining=0;
+    } else n=esp_http_client_read(h,chunk,sizeof chunk);
     if (n==-ESP_ERR_HTTP_EAGAIN) continue;
     if (n<0) return fail("Status network error");
     if (!n) break;
@@ -402,7 +432,13 @@ const char *readEvents(esp_http_client_handle_t h,char *line,size_t limit,Confir
         if (watch.kind!=Watch::Once)
           Serial0.printf("Hub stream event %u at %lu ms %s\n",events,
                          (unsigned long)(millis()-since),wait?"pending":"stop");
-        if (!wait) return result;
+        if (!wait) {
+          if (!follow && h==live.client) {
+            remaining=n-i-1;
+            memcpy(remainder,chunk+i+1,remaining);
+          }
+          return result;
+        }
         if (watch.kind==Watch::Target)
           for (int j=0;j<catalog.size;++j)
             if (catalog.rows[j].node==pending.target && snapshot.modes[j]=='C') window=4000;
@@ -520,6 +556,71 @@ bool rejectSession() {
   checkAccess=true;
   return true;
 }
+// AllScan sends nodes only on changes and nodetimes every half second.
+// Drain queued events through a quiet boundary, retaining the last verified
+// snapshot only when the same hub is still emitting valid heartbeats.
+bool pollFeed() {
+  if (syncRequested || pending.action!=Action::None || !dashboardFeed ||
+      !live.client || published.count<0 || millis()-feedAt>8000 ||
+      live.station!=uint32_t(WiFi.localIP()) || live.tunneled!=vpn::enabled()) return false;
+  ifreq iface{};
+  if (vpn::enabled() && (!vpn::bindHub(iface) || strcmp(iface.ifr_name,live.bound))) return false;
+  constexpr size_t limit=32768;
+  char *line=static_cast<char*>(ps_malloc(limit));
+  if (!line) return false;
+  snapshot=published;
+  enum { Other, Nodes, Times } event=Other;
+  size_t used=0;
+  bool ok=false, seen=false, invalid=false;
+  char chunk[256];
+  uint32_t start=millis();
+  esp_http_client_set_timeout_ms(live.client,100);
+  while (!invalid && millis()-start<1250) {
+    int n=remaining;
+    if (n) { memcpy(chunk,remainder,n); remaining=0; }
+    else n=esp_http_client_read(live.client,chunk,sizeof chunk);
+    if (n==-ESP_ERR_HTTP_EAGAIN) {
+      if (seen && !used && event==Other) { ok=true; break; }
+      continue;
+    }
+    if (n<=0) break;
+    for (int i=0;i<n;++i) {
+      char c=chunk[i];
+      if (c=='\r') continue;
+      if (c!='\n') {
+        if (!c || used+1>=limit) { invalid=true; break; }
+        line[used++]=c;
+        continue;
+      }
+      line[used]=0;
+      used=0;
+      if (!strcmp(line,"event: errMsg")) { invalid=true; break; }
+      if (!strncmp(line,"event:",6)) {
+        event=!strcmp(line,"event: nodes")?Nodes:!strcmp(line,"event: nodetimes")?Times:Other;
+      } else if (!*line) event=Other;
+      else if (event!=Other && !strncmp(line,"data:",5)) {
+        if (event==Nodes) {
+          parseNodes(line+5);
+          invalid=snapshot.count<0;
+        } else {
+          auto root=cJSON_ParseWithOpts(line+5,nullptr,true);
+          auto node=cJSON_GetObjectItemCaseSensitive(root,id);
+          invalid=!matches(cJSON_GetObjectItemCaseSensitive(node,"node"));
+          cJSON_Delete(root);
+        }
+        if (invalid) break;
+        seen=true;
+        event=Other;
+      }
+    }
+  }
+  free(line);
+  if (!ok) { snapshot={}; snapshot.count=-1; return false; }
+  feedAt=millis();
+  Serial0.printf("Hub status feed reused ms=%lu\n",(unsigned long)(feedAt-start));
+  return true;
+}
+
 const char *fetch(bool statusOnly=false,Confirmation watch={}) {
   snapshot={};
   snapshot.count=-1;
@@ -532,6 +633,10 @@ const char *fetch(bool statusOnly=false,Confirmation watch={}) {
     if (time(nullptr)<1735689600) return "Clock sync failed";
   }
   if (!vpn::ready()) return "Waiting for VPN";
+  if (dashboardFeed && !checkAccess && !restorePending && !rejected && !form[0] &&
+      checkedAt && millis()-checkedAt<60000 && session.valid() && !session.expired() &&
+      pollFeed()) return "Node verified";
+  closeLive();
   if (restorePending && !form[0]) {
     restorePending=false;
     restoredSession=vehicle::load(session) && !session.expired();
@@ -587,7 +692,13 @@ const char *fetch(bool statusOnly=false,Confirmation watch={}) {
       if (session.valid()) savePending|=before!=atoll(session.expiry);
     }
     snapshot.favorites=catalog;
-    Request &r=channel;
+    // Open a fresh status stream for every control preflight, including
+    // each intermediate switch. Reserve the permission socket for POST.
+    bool background=!syncRequested && pending.action==Action::None && session.valid() &&
+                    !rejected && !channel.client;
+    bool split=pending.action!=Action::None && !statusOnly && channel.reusable &&
+               ESP.getMaxAllocHeap()>=24576;
+    Request &r=(background || split)?live:channel;
     int code=openRequest(r,false);
     if (code<0) return r.failure?r.failure:"Status network error";
     if (code!=200 || !r.stream) {
@@ -611,7 +722,12 @@ const char *fetch(bool statusOnly=false,Confirmation watch={}) {
       session=r.issued;
       savePending=true;
     }
-    r.reset();
+    if ((background || split) && snapshot.count>=0 && !rejected) {
+      r.finish();
+      dashboardFeed=background;
+      feedAt=millis();
+    }
+    else r.reset();
     if (snapshot.count<0) return result;
     if (rejected) return "Sign in again / check permissions";
     if (session.valid() && vehicle::enabled()) {
@@ -660,6 +776,21 @@ bool sendOne(unsigned node,Action action) {
   return accepted;
 }
 
+// A terminal action can follow the preflight stream, since its requested
+// change was absent in that first snapshot. Never use it to authorize a
+// subsequent command. A silent or closed feed gets a new read-only GET.
+const char *confirm(Confirmation watch) {
+  if (!live.client) return fetch(true,watch);
+  snapshot.count=-1;
+  char *line=static_cast<char*>(ps_malloc(32768));
+  const char *result=line?readEvents(live.client,line,32768,watch,true):"PSRAM unavailable";
+  free(line);
+  closeLive();
+  if (snapshot.count<0 && (!strcmp(result,"Status timed out") ||
+                           !strcmp(result,"Status network error"))) return fetch(true);
+  return result;
+}
+
 const char *execute() {
   const char *status=fetch();
   if (pending.action==Action::None || snapshot.count<0) return status;
@@ -673,7 +804,7 @@ const char *execute() {
     if (connect==manualLinked) return connect?"Already linked":"Node not linked";
     if (!sendOne(pending.target,pending.action)) return "Manual request unconfirmed";
     for (int pass=0;pass<2;++pass) {
-      status=fetch(true,pass?Confirmation{}:Confirmation{Watch::Manual});
+      status=pass?fetch(true):confirm({Watch::Manual});
       if (snapshot.count<0) return status;
       if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
       if (manualLinked==connect) break;
@@ -691,7 +822,8 @@ const char *execute() {
     // A further command requires a fresh catalog and permission check.
     bool more=pending.target || (expected & pending.dropMask);
     for (int pass=0;pass<2;++pass) {
-      status=fetch(!more || pass>0,pass?Confirmation{}:Confirmation{Watch::Remove,bit});
+      status=pass?fetch(true):more?fetch(false,{Watch::Remove,bit}):
+             confirm({Watch::Remove,bit});
       if (snapshot.count<0) return status;
       if (!catalog.sameNodes(published.favorites)) return "Favorites changed - stopped";
       if ((snapshot.active&~bit)!=expected || !retained(requiredSpokes,snapshot.spokes))
@@ -705,7 +837,7 @@ const char *execute() {
   if (!pending.target) return pending.action==Action::Drop?"Favorite disconnected":"Favorites disconnected";
   if (!sendOne(pending.target,pending.action)) return "Request unconfirmed";
   for (int pass=0;pass<2;++pass) {
-    status=fetch(true,pass?Confirmation{}:Confirmation{Watch::Target});
+    status=pass?fetch(true):confirm({Watch::Target});
     if (snapshot.count<0) return status;
     if (!retained(requiredSpokes,snapshot.spokes)) return "Check protected links";
     for (int i=0;i<catalog.size;++i) if (catalog.rows[i].node==pending.target &&
@@ -729,7 +861,9 @@ void worker(void *) {
   uint32_t start=commandStart;
   snapshot.status=execute();
   consumePrepared=false;
-  channel.reset();
+  if (!dashboardFeed || snapshot.count<0) closeLive();
+  if (!channel.reusable || !acceptedByHub || snapshot.count<0 || !session.valid() ||
+      checkAccess || rejected) channel.reset();
   acceptedByHub=false;
   if (pending.action!=Action::None) {
     const char *verb=pending.action==Action::Connect?"connect":pending.action==Action::Monitor?"monitor":
@@ -767,6 +901,7 @@ void launch(Plan job={},bool sync=true,uint32_t started=millis()) {
   }
 }
 void prepareWorker(void*) {
+  closeLive();
   preparedCode=openRequest(channel,false,nullptr,true);
   preparedAt=millis();
   ready.store(true);
@@ -808,8 +943,14 @@ void prepareControl() {
   }
 }
 
-void serviceControl(bool selecting) {
-  if (!preparing) return;
+void serviceControl(bool selecting,bool onDashboard) {
+  if (!preparing) {
+    if (!busy() && dashboardFeed && (!onDashboard || !vpn::ready() ||
+        WiFi.status()!=WL_CONNECTED || millis()-feedAt>8000)) closeLive();
+    if (!busy() && channel.client && (!vpn::ready() || WiFi.status()!=WL_CONNECTED ||
+        millis()-channel.drainedAt>=3000)) channel.reset();
+    return;
+  }
   if (!selecting && !submitted) abandoned=true;
   if (!ready.load()) return;
   const bool fresh=freshPermission(preparedCode,millis()-preparedAt);
@@ -829,6 +970,8 @@ void serviceControl(bool selecting) {
 const Snapshot &view() { return published; }
 void clear() {
   if (busy()) return;
+  channel.reset();
+  closeLive();
   session.wipe();
   explicit_bzero(form,sizeof form);
   published={};

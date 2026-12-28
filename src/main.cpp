@@ -173,7 +173,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.22.0");
+  title(HOME,"AllStar-CYD 0.23.0");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -223,9 +223,14 @@ void updateTick() {
   if (shownUpdate!=state()) return updateMenu();
   if (shownUpdate==Restart && millis()-updateShownAt>=1200) ESP.restart();
   if (shownUpdate!=Installing) return;
-  static int last=-1;
-  int value=progress();
-  if (last==value && millis()-updateShownAt>100) return;
+  static int last=-1, lastRetry=-1;
+  int value=progress(), attempt=updates::retry();
+  if (last==value && attempt==lastRetry && millis()-updateShownAt>100) return;
+  lastRetry=attempt;
+  if (attempt) {
+    graphics().fillRect(8,122,302,15,bg);
+    label(8,125,"Download retry "+String(attempt)+" of 3",ST77XX_YELLOW,1);
+  }
   last=value;
   graphics().fillRect(8,185,304,32,bg);
   graphics().fillRect(8,185,240,20,panel);
@@ -1034,7 +1039,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.22.0");
+  Serial0.println("AllStar-CYD Community 0.23.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -1058,7 +1063,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   display.invertDisplay(false);
   graphics().setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.22.0");
+  title(HOME,"AllStar-CYD 0.23.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -1100,7 +1105,7 @@ void updateUI() {
     return;
   }
   if (tap(p)) press(p);
-  hub::serviceControl(screen==CHOOSE || screen==MANUAL_CONFIRM || screen==DROP_GROUP);
+  hub::serviceControl(screen==CHOOSE || screen==MANUAL_CONFIRM || screen==DROP_GROUP,screen==HUB);
   if (screen==UPDATES) updateTick();
   if (screen==LOADING && !hub::busy()) hubScreen();
   else if (screen==LOADING && !showedAcceptance && hub::verifying()) {
