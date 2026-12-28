@@ -13,6 +13,8 @@ These v0.20.0 screen renders use sample node numbers and call signs.
 | Favorites | Manual entry |
 | :---: | :---: |
 | ![Four favorites with the linked node highlighted in green](screenshots/favorites.png) | ![Telephone keypad for entering a node number](screenshots/keypad.png) |
+| **Connecting a favorite** | **Disconnecting a favorite** |
+| ![Connecting to the highlighted favorite with two protected links](screenshots/connecting.png) | ![Disconnecting the highlighted favorite while skipping protected nodes](screenshots/disconnecting.png) |
 | **Connected nodes** | **Settings** |
 | ![Three connected nodes with two marked as protected](screenshots/links.png) | ![Display, Wi-Fi, AllScan, Tailscale and web setup controls](screenshots/settings.png) |
 
