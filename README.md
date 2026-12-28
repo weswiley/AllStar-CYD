@@ -8,7 +8,7 @@ This beta targets the ESP32-C5HR8 with 16 MB flash, 8 MB PSRAM,
 
 ## Touchscreen preview
 
-These v0.20.0 screen renders use sample node numbers and call signs.
+These screen renders use sample node numbers, call signs and release versions.
 
 | Favorites | Manual entry |
 | :---: | :---: |
@@ -19,6 +19,35 @@ These v0.20.0 screen renders use sample node numbers and call signs.
 | ![Connecting to the highlighted favorite with two protected links](screenshots/connecting.png) | ![Disconnecting the highlighted favorite while skipping protected nodes](screenshots/disconnecting.png) |
 | **Connected nodes** | **Settings** |
 | ![Three connected nodes with two marked as protected](screenshots/links.png) | ![Display, Wi-Fi, AllScan, Tailscale and web setup controls](screenshots/settings.png) |
+
+## Update from the touchscreen
+
+Boards running v0.20.0 or earlier need one USB upgrade to v0.21.0 or later.
+After that, connect to Wi-Fi with internet access and tap **Settings → Updates
+→ Check**. The controller checks the [latest GitHub release](https://github.com/weswiley/AllStar-CYD/releases/latest)
+directly over HTTPS, independently of your AllScan connection. If the latest
+release has no OTA assets, the check reports that no OTA release is published.
+
+| Check from the device | Review a newer version (example) |
+| :---: | :---: |
+| ![Check for a firmware update](screenshots/ota-check.png) | ![Confirm installation or go back](screenshots/ota-confirm.png) |
+
+Tap **Install** only when parked with steady power. The device downloads
+the application, displays progress and restarts. **Back** leaves the
+installed version alone. Checks and installations are manual.
+
+The updater checks the board identifier, version, length, ESP32-C5 image
+and SHA-256 digest before selecting the new boot slot. It trusts the GitHub
+release publisher over HTTPS. The checksum is not a separate signature.
+The inactive application slot receives the image. NVS, bootloader and
+partition table stay in place. On a rollback-enabled bootloader, the new
+firmware confirms boot from the UI loop after 15 seconds of uptime. A reset
+before confirmation can roll back the update. A failed network login alone
+does not trigger rollback.
+
+After OTA, use the touchscreen for subsequent updates. The USB installer's
+**Upgrade only** always writes the first slot and cannot switch back from
+the second slot. Avoid a fresh install to troubleshoot a network error.
 
 ## Install
 
@@ -81,6 +110,16 @@ The encryption key is stored on the device along with Wi-Fi and identity
 data. Someone with physical access could recover the password. Use a
 dedicated account and revoke access if the board is lost. Do not operate
 while driving.
+
+## Version 0.21.0 beta
+
+Adds manual GitHub release updates for the NM-CYD-C5 with the default
+16 MB layout. The two 0x640000-byte app slots start at 0x10000 and 0x650000.
+Maintainers publish by pushing a matching numeric version tag such as
+`v0.21.0` after testing. The release workflow builds, checks the Web Flasher
+and publishes `ota.txt`, `AllStar-CYD-C5.bin` and `notices.txt`. A push to
+main alone only deploys the Web Flasher. The device uses the latest release
+for metadata and the exact version tag for the application download.
 
 ## Version 0.20.0 beta
 

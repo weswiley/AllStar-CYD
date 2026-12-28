@@ -24,7 +24,7 @@ async function get(name){
 }
 async function files(){
   const manifest=await (await get('manifest.json')).json();
-  if(manifest.version!=='0.20.0') throw Error('Version mismatch. Reload this page.');
+  if(manifest.version!=='0.21.0') throw Error('Version mismatch. Reload this page.');
   return Promise.all(layout.map(async ([name,address,max])=>{
     const data=new Uint8Array(await (await get(name)).arrayBuffer());
     const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',data));

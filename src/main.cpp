@@ -8,6 +8,7 @@
 #include "tls_memory.h"
 #include "setup_portal.h"
 #include "hub.h"
+#include "updates.h"
 #include "trust.h"
 #include "vehicle.h"
 #include "esp_rom_crc.h"
@@ -31,7 +32,7 @@ constexpr uint8_t levels[]={255,130,45};
 const char *brightnessName[]={"Day","Dim","Night"};
 Calibration cal{};
 int step;
-enum Screen { SETTINGS_MENU, DISPLAY_MENU, WIFI_MENU, TAIL_MENU, WEB_CONFIRM, CERT_CONFIRM, WEB_SETUP, TAIL_QR, CAL, HOME, SCAN, LIST, KEYS, JOIN, FORGET, HUB, LOADING, CHOOSE, OPTIONS, DROP_GROUP, VEHICLE, ERASE_LOGIN, MANUAL, MANUAL_ACTION, MANUAL_CONFIRM };
+enum Screen { UPDATES, SETTINGS_MENU, DISPLAY_MENU, WIFI_MENU, TAIL_MENU, WEB_CONFIRM, CERT_CONFIRM, WEB_SETUP, TAIL_QR, CAL, HOME, SCAN, LIST, KEYS, JOIN, FORGET, HUB, LOADING, CHOOSE, OPTIONS, DROP_GROUP, VEHICLE, ERASE_LOGIN, MANUAL, MANUAL_ACTION, MANUAL_CONFIRM };
 Screen screen;
 enum Entry { NETWORK, USERNAME, PASSWORD };
 Entry entry=NETWORK;
@@ -172,7 +173,7 @@ bool viewingLinks=false;
 int linkPage=0;
 void home() {
   viewingLinks=false;
-  title(HOME,"AllStar-CYD 0.20.0");
+  title(HOME,"AllStar-CYD 0.21.0");
   label(9,32,"Hub "+String(site.node));
   label(237,15,vehicle::enabled()?"Car ON":"Car OFF",mint,1);
   label(9,55,online?"Wi-Fi "+WiFi.localIP().toString():"Wi-Fi offline",online?mint:ST77XX_YELLOW);
@@ -185,12 +186,51 @@ void home() {
 void settingsMenu() {
   autoOpen=false;
   title(SETTINGS_MENU,"Settings");
-  button(0,42,160,66,"Display",true);
-  button(160,42,160,66,"Wi-Fi",true);
-  button(0,108,160,66,"AllScan",true);
-  button(160,108,160,66,"Tailscale",true);
-  button(0,174,160,66,"Web setup");
-  button(160,174,160,66,"Home");
+  button(0,40,160,50,"Display",true);
+  button(160,40,160,50,"Wi-Fi",true);
+  button(0,90,160,50,"AllScan",true);
+  button(160,90,160,50,"Tailscale",true);
+  button(0,140,160,50,"Web setup");
+  button(160,140,160,50,"Updates",true);
+  button(0,190,320,50,"Home");
+}
+updates::State shownUpdate=updates::Idle;
+uint32_t updateShownAt=0;
+void updateMenu() {
+  using namespace updates;
+  title(UPDATES,"Firmware updates");
+  shownUpdate=state();
+  updateShownAt=millis();
+  label(8,40,String("Installed  ")+current);
+  label(8,68,"GitHub / weswiley/AllStar-CYD",mint,1);
+  if (shownUpdate==Checking || shownUpdate==Installing || shownUpdate==Restart) {
+    label(8,100,shownUpdate==Checking?"Checking GitHub...":
+          shownUpdate==Restart?"Restarting...":"Installing...",mint);
+    label(8,145,"Keep power connected",ST77XX_YELLOW);
+    return;
+  }
+  if (shownUpdate==Available) {
+    label(8,95,String("Available  ")+version(),mint);
+    label(8,127,"Installs and restarts. Keep power connected.",ST77XX_YELLOW,1);
+  } else if (shownUpdate==Current) label(8,95,"Up to date",mint);
+  else if (shownUpdate==Failed) label(8,95,detail(),ST77XX_YELLOW,1);
+  else label(8,95,"Check for a new release");
+  button(0,174,136,66,"Back");
+  button(136,174,184,66,shownUpdate==Available?"Install":"Check",true);
+}
+void updateTick() {
+  using namespace updates;
+  if (shownUpdate!=state()) return updateMenu();
+  if (shownUpdate==Restart && millis()-updateShownAt>=1200) ESP.restart();
+  if (shownUpdate!=Installing) return;
+  static int last=-1;
+  int value=progress();
+  if (last==value && millis()-updateShownAt>100) return;
+  last=value;
+  graphics().fillRect(8,185,304,32,bg);
+  graphics().fillRect(8,185,240,20,panel);
+  graphics().fillRect(8,185,240*value/100,20,teal);
+  label(254,188,String(value)+"%");
 }
 void displayMenu() {
   title(DISPLAY_MENU,"Display");
@@ -609,10 +649,18 @@ void press(Point p) {
       if (x>=232 && y>=177) { qrHidden=true; home(); }
       return;
     case SETTINGS_MENU:
-      if (y<42) return;
-      if (y<108) return x<160?displayMenu():wifiMenu();
-      if (y<174) return x<160?vehicleMenu():tailMenu();
-      return x<160?confirmSetup():home();
+      if (y<40) return;
+      if (y<90) return x<160?displayMenu():wifiMenu();
+      if (y<140) return x<160?vehicleMenu():tailMenu();
+      if (y<190) return x<160?confirmSetup():updateMenu();
+      return home();
+    case UPDATES:
+      if (y<174 || shownUpdate!=updates::state() || shownUpdate==updates::Checking ||
+          shownUpdate==updates::Installing || shownUpdate==updates::Restart) return;
+      if (x<136) return settingsMenu();
+      if (shownUpdate==updates::Available && millis()-updateShownAt<1000) return;
+      if (!hub::busy()) updates::start(shownUpdate==updates::Available);
+      return updateMenu();
     case DISPLAY_MENU:
       if (y<40) return;
       if (y<90) {
@@ -981,7 +1029,7 @@ void tick() {
 
 void setup() {
   Serial0.begin(115200,SERIAL_8N1,12,11);
-  Serial0.println("AllStar-CYD Community 0.20.0");
+  Serial0.println("AllStar-CYD Community 0.21.0");
   tlsMemory::begin();
   storage=prefs.begin("cyd-community",false);
   if (storage) { vpn::begin(prefs); vehicle::begin(prefs); switching=prefs.getBool("switchFav",true); }
@@ -1005,7 +1053,7 @@ void setup() {
   orientDisplay(storage && prefs.getBool("flip180",false));
   display.invertDisplay(false);
   graphics().setTextWrap(false);
-  title(HOME,"AllStar-CYD 0.20.0");
+  title(HOME,"AllStar-CYD 0.21.0");
   label(10,100,"Hold to recalibrate");
   int consecutive=0;
   for (int i=0;i<100 && consecutive<30;++i) {
@@ -1047,6 +1095,7 @@ void updateUI() {
     return;
   }
   if (tap(p)) press(p);
+  if (screen==UPDATES) updateTick();
   if (screen==LOADING && !hub::busy()) hubScreen();
 
   if (polling && !hub::busy()) {
@@ -1121,5 +1170,10 @@ void updateUI() {
 void loop() {
   updateUI();
   frame.flush(display);
+  static bool confirmed=false;
+  if (!confirmed && millis()>=15000) {
+    updates::confirmBoot();
+    confirmed=true;
+  }
   delay(5);
 }
