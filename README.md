@@ -6,6 +6,16 @@ This beta targets the ESP32-C5HR8 with 16 MB flash, 8 MB PSRAM,
 
 **[Open the USB web installer](https://weswiley.github.io/AllStar-CYD/)**
 
+## Touchscreen preview
+
+These v0.20.0 screen renders use sample node numbers and call signs.
+
+| Favorites | Manual entry |
+| :---: | :---: |
+| ![Four favorites with the linked node highlighted in green](screenshots/favorites.png) | ![Telephone keypad for entering a node number](screenshots/keypad.png) |
+| **Connected nodes** | **Settings** |
+| ![Three connected nodes with two marked as protected](screenshots/links.png) | ![Display, Wi-Fi, AllScan, Tailscale and web setup controls](screenshots/settings.png) |
+
 ## Install
 
 Use a USB data cable and desktop Chrome or Edge. Back up the board first
